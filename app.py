@@ -1011,6 +1011,73 @@ def editable_columns(df: pd.DataFrame) -> list[str]:
     return [column for column in columns if column in df.columns]
 
 
+def render_section_header(number: str, title: str, subtitle: str) -> None:
+    st.markdown(
+        f"""
+        <div class="section-header">
+            <div class="section-number">{number}</div>
+            <div>
+                <div class="section-title">{title}</div>
+                <div class="section-subtitle">{subtitle}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_workflow_strip() -> None:
+    steps = [
+        ("01", "Input", "Dokumen & sinyal"),
+        ("02", "Konteks", "Update internet"),
+        ("03", "AI Draft", "Analisis risiko"),
+        ("04", "Review", "Setuju, ulang, tolak"),
+    ]
+    cards = "\n".join(
+        (
+            f'<div class="workflow-card">'
+            f'<div class="workflow-number">{number}</div>'
+            f'<div class="workflow-title">{title}</div>'
+            f'<div class="workflow-caption">{caption}</div>'
+            f"</div>"
+        )
+        for number, title, caption in steps
+    )
+    st.markdown(f'<div class="workflow-strip">{cards}</div>', unsafe_allow_html=True)
+
+
+def render_empty_state() -> None:
+    st.markdown(
+        """
+        <div class="empty-state">
+            <div class="empty-title">Belum ada draft risiko</div>
+            <div class="empty-copy">Lengkapi dokumen, sinyal eksternal, dan konteks internet bila perlu, lalu klik tombol analisis untuk membuat draft yang bisa diedit.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_decision_summary(df: pd.DataFrame) -> None:
+    counts = df["Review Decision"].value_counts().to_dict() if "Review Decision" in df.columns else {}
+    cards = [
+        ("Setuju", counts.get("Setuju", 0), "Masuk Risk Register", "approved"),
+        ("Review Ulang", counts.get("Review Ulang", 0), "Butuh klarifikasi", "review"),
+        ("Tolak", counts.get("Tolak", 0), "Tidak dimasukkan", "rejected"),
+    ]
+    html = "\n".join(
+        (
+            f'<div class="decision-card decision-{css_class}">'
+            f'<div class="decision-count">{count}</div>'
+            f'<div class="decision-label">{label}</div>'
+            f'<div class="decision-copy">{copy}</div>'
+            f"</div>"
+        )
+        for label, count, copy, css_class in cards
+    )
+    st.markdown(f'<div class="decision-grid">{html}</div>', unsafe_allow_html=True)
+
+
 def render_header() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="ERM", layout="wide")
     st.markdown(
@@ -1023,25 +1090,35 @@ def render_header() -> None:
             --rsm-ink: #263238;
             --rsm-line: #D8DEE4;
             --rsm-soft: #F6F8FA;
+            --rsm-blue-dark: #116985;
+            --rsm-red: #B42318;
+            --rsm-amber: #B54708;
         }
-        .stApp {background: #F7F9FB;}
-        .block-container {padding-top: 1rem; padding-bottom: 2rem; max-width: 1480px;}
+        .stApp {background: #F4F7F9;}
+        .block-container {padding-top: .85rem; padding-bottom: 2rem; max-width: 1480px;}
         h1, h2, h3 {letter-spacing: 0 !important; color: var(--rsm-ink);}
         h1 {font-size: 1.8rem !important;}
-        h2 {font-size: 1.2rem !important; margin-top: 1.2rem !important;}
-        h3 {font-size: 1rem !important; margin-top: .9rem !important;}
+        h2 {font-size: 1.14rem !important; margin-top: 1.15rem !important;}
+        h3 {font-size: .98rem !important; margin-top: .8rem !important;}
         [data-testid="stSidebar"] {background: #FFFFFF; border-right: 1px solid var(--rsm-line);}
         [data-testid="stSidebar"] h2 {color: var(--rsm-grey);}
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {font-size: .88rem;}
+        [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea {
+            border-radius: 6px;
+            border-color: #C8D1DA;
+        }
         div.stButton > button[kind="primary"] {
-            background: var(--rsm-blue);
-            border: 1px solid var(--rsm-blue);
+            background: var(--rsm-blue-dark);
+            border: 1px solid var(--rsm-blue-dark);
             color: white;
             border-radius: 6px;
             font-weight: 700;
+            box-shadow: 0 6px 16px rgba(17,105,133,.18);
         }
         div.stButton > button {
             border-radius: 6px;
             border: 1px solid var(--rsm-line);
+            font-weight: 650;
         }
         [data-testid="stDataFrame"], [data-testid="stDataEditor"] {
             border: 1px solid var(--rsm-line);
@@ -1050,23 +1127,37 @@ def render_header() -> None:
             background: white;
         }
         [data-testid="stMetricValue"] {font-size: 1.45rem;}
+        [data-testid="stMetricLabel"] {color: #60717B;}
         [data-testid="stMetric"] {
             background: white;
             border: 1px solid var(--rsm-line);
             border-radius: 6px;
             padding: .8rem 1rem;
+            box-shadow: 0 4px 14px rgba(38,50,56,.05);
         }
         .rsm-hero {
             background: #FFFFFF;
             border: 1px solid var(--rsm-line);
-            border-top: 5px solid var(--rsm-blue);
+            border-top: 5px solid var(--rsm-blue-dark);
             border-radius: 6px;
-            padding: 1.1rem 1.2rem;
+            padding: 1.25rem 1.3rem;
             margin-bottom: 1.1rem;
             display: flex;
             justify-content: space-between;
             gap: 1.2rem;
             align-items: flex-start;
+            box-shadow: 0 10px 30px rgba(38,50,56,.08);
+            position: relative;
+            overflow: hidden;
+        }
+        .rsm-hero:after {
+            content: "";
+            position: absolute;
+            right: 0;
+            top: 0;
+            width: 220px;
+            height: 5px;
+            background: linear-gradient(90deg, var(--rsm-green), var(--rsm-blue));
         }
         .rsm-eyebrow {
             color: var(--rsm-grey);
@@ -1078,7 +1169,7 @@ def render_header() -> None:
         }
         .rsm-title {
             color: var(--rsm-ink);
-            font-size: 1.7rem;
+            font-size: 1.9rem;
             font-weight: 800;
             line-height: 1.18;
         }
@@ -1112,18 +1203,162 @@ def render_header() -> None:
             font-weight: 900;
             letter-spacing: -.03rem;
         }
+        .hero-tags {
+            display: flex;
+            gap: .45rem;
+            flex-wrap: wrap;
+            margin-top: .75rem;
+        }
+        .hero-tag {
+            border: 1px solid #D5DEE5;
+            background: #F8FAFC;
+            color: #42535D;
+            border-radius: 999px;
+            padding: .22rem .58rem;
+            font-size: .76rem;
+            font-weight: 700;
+        }
+        .workflow-strip {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: .75rem;
+            margin: .2rem 0 1.15rem;
+        }
+        .workflow-card {
+            background: white;
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            padding: .85rem .9rem;
+            box-shadow: 0 5px 18px rgba(38,50,56,.05);
+            position: relative;
+        }
+        .workflow-card:before {
+            content: "";
+            position: absolute;
+            left: 0;
+            top: 0;
+            bottom: 0;
+            width: 4px;
+            background: var(--rsm-blue);
+            border-radius: 6px 0 0 6px;
+        }
+        .workflow-number {
+            color: var(--rsm-blue-dark);
+            font-size: .75rem;
+            font-weight: 900;
+            letter-spacing: .08rem;
+        }
+        .workflow-title {
+            color: var(--rsm-ink);
+            font-size: 1rem;
+            font-weight: 850;
+            margin-top: .12rem;
+        }
+        .workflow-caption {
+            color: #60717B;
+            font-size: .82rem;
+            margin-top: .12rem;
+        }
+        .section-header {
+            display: flex;
+            align-items: center;
+            gap: .7rem;
+            background: #FFFFFF;
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            padding: .78rem .9rem;
+            margin: 1rem 0 .65rem;
+            box-shadow: 0 4px 16px rgba(38,50,56,.04);
+        }
+        .section-number {
+            min-width: 38px;
+            height: 38px;
+            border-radius: 6px;
+            background: #E9F5F9;
+            color: var(--rsm-blue-dark);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 900;
+        }
+        .section-title {
+            font-size: 1.02rem;
+            font-weight: 850;
+            color: var(--rsm-ink);
+        }
+        .section-subtitle {
+            font-size: .84rem;
+            color: #60717B;
+            margin-top: .08rem;
+        }
+        .empty-state {
+            background: white;
+            border: 1px dashed #B8C5CE;
+            border-radius: 6px;
+            padding: 1.4rem 1.2rem;
+            margin: .65rem 0 1rem;
+            text-align: center;
+        }
+        .empty-title {
+            font-weight: 850;
+            color: var(--rsm-ink);
+            font-size: 1.05rem;
+        }
+        .empty-copy {
+            color: #60717B;
+            font-size: .9rem;
+            max-width: 680px;
+            margin: .35rem auto 0;
+        }
+        .decision-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: .7rem;
+            margin: .65rem 0 .85rem;
+        }
+        .decision-card {
+            background: white;
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            padding: .78rem .9rem;
+        }
+        .decision-approved {border-left: 4px solid var(--rsm-green);}
+        .decision-review {border-left: 4px solid var(--rsm-amber);}
+        .decision-rejected {border-left: 4px solid var(--rsm-red);}
+        .decision-count {
+            font-size: 1.4rem;
+            color: var(--rsm-ink);
+            font-weight: 900;
+            line-height: 1;
+        }
+        .decision-label {
+            margin-top: .26rem;
+            color: var(--rsm-ink);
+            font-weight: 800;
+        }
+        .decision-copy {
+            color: #60717B;
+            font-size: .8rem;
+            margin-top: .1rem;
+        }
         .risk-note {
-            border-left: 4px solid var(--rsm-green);
-            padding: .75rem 1rem;
+            border-left: 5px solid var(--rsm-green);
+            padding: .9rem 1rem;
             background: #FFFFFF;
             border-top: 1px solid var(--rsm-line);
             border-right: 1px solid var(--rsm-line);
             border-bottom: 1px solid var(--rsm-line);
             border-radius: 0 6px 6px 0;
             color: #263238;
-            margin-bottom: .6rem;
+            margin-bottom: .75rem;
+            box-shadow: 0 6px 18px rgba(38,50,56,.05);
         }
         .small-muted {color: #64748b; font-size: .9rem;}
+        @media (max-width: 900px) {
+            .rsm-hero {flex-direction: column;}
+            .workflow-strip, .decision-grid {grid-template-columns: 1fr;}
+            .rsm-lockup {justify-content: flex-start;}
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1135,6 +1370,12 @@ def render_header() -> None:
                 <div class="rsm-eyebrow">AI-Augmented ERM Prototype</div>
                 <div class="rsm-title">Paragon Product Risk Intelligence</div>
                 <div class="rsm-subtitle">Draft risiko produk berbasis dokumen internal, sinyal eksternal, konteks internet, dan validasi risk owner.</div>
+                <div class="hero-tags">
+                    <span class="hero-tag">COSO ERM 2017</span>
+                    <span class="hero-tag">ISO 31000</span>
+                    <span class="hero-tag">Human-in-the-loop</span>
+                    <span class="hero-tag">Local SQLite</span>
+                </div>
             </div>
             <div class="rsm-lockup" aria-label="RSM brand lockup">
                 <div class="rsm-bars"><span></span><span></span><span></span></div>
@@ -1144,6 +1385,7 @@ def render_header() -> None:
         """,
         unsafe_allow_html=True,
     )
+    render_workflow_strip()
 
 
 def render_sidebar() -> tuple[int, bool, EngineSettings]:
@@ -1232,7 +1474,7 @@ def render_inputs() -> tuple[list[TextSource], list[dict[str, Any]]]:
     left, right = st.columns([1.05, 0.95], gap="large")
 
     with left:
-        st.subheader("1. Dokumen Internal")
+        render_section_header("01", "Dokumen Internal", "Unggah atau paste evidence internal seperti complaint, QA, RCSA, audit, dan supplier update.")
         uploaded_files = st.file_uploader(
             "Upload dokumen internal",
             type=["txt", "md", "csv", "pdf", "docx"],
@@ -1246,7 +1488,7 @@ def render_inputs() -> tuple[list[TextSource], list[dict[str, Any]]]:
         )
 
     with right:
-        st.subheader("2. Sinyal Eksternal")
+        render_section_header("02", "Sinyal Eksternal", "Pilih contoh sinyal atau tambahkan berita, regulasi, dan isu pasar yang relevan.")
         selected = st.multiselect(
             "Pilih contoh sinyal",
             options=[signal["signal"] for signal in SAMPLE_SIGNALS],
@@ -1282,8 +1524,7 @@ def render_inputs() -> tuple[list[TextSource], list[dict[str, Any]]]:
 
 
 def render_web_context(settings: EngineSettings) -> list[dict[str, Any]]:
-    st.subheader("3. Konteks Internet")
-    st.caption("Opsional. Gunakan untuk memperbarui konteks eksternal sebelum membuat draft analisis.")
+    render_section_header("03", "Konteks Internet", "Perbarui konteks eksternal terkini sebelum membuat draft analisis risiko.")
     updated_this_run = False
 
     col_left, col_right = st.columns([0.8, 0.2])
@@ -1354,10 +1595,10 @@ def render_methodology() -> None:
 
 def render_results(df: pd.DataFrame, internal_sources: list[TextSource], external_signals: list[dict[str, Any]]) -> None:
     st.divider()
-    st.subheader("4. Draft Analisis Risiko")
+    render_section_header("04", "Draft Analisis Risiko", "Review dan edit hasil AI sebelum menyimpan keputusan ke database lokal.")
 
     if df.empty:
-        st.info("Klik tombol analisis untuk membuat draft. Draft bisa diedit sebelum disimpan ke risk register.")
+        render_empty_state()
         render_saved_register()
         return
 
@@ -1398,6 +1639,7 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
     )
     edited_df = normalize_risk_dataframe(edited_df)
     st.session_state["edited_draft_df"] = edited_df
+    render_decision_summary(edited_df)
 
     action_cols = st.columns([1, 1, 1])
     if action_cols[0].button("Simpan Keputusan Review", type="primary", width="stretch"):
@@ -1452,7 +1694,7 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
 def render_saved_register() -> None:
     database_df = load_review_database()
     st.divider()
-    st.subheader("5. Risk Register")
+    render_section_header("05", "Risk Register", "Risiko yang disetujui masuk register, sementara keputusan lain tersimpan sebagai riwayat review.")
     if database_df.empty:
         st.caption("Belum ada risiko yang disimpan. Review draft dulu, lalu klik Simpan Keputusan Review.")
         return
