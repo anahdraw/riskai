@@ -48,6 +48,10 @@ COLUMN_LABELS = {
     "Review Note": "Catatan Review",
     "Database ID": "ID Database",
     "Batch ID": "Batch Review",
+    "Duplicate Status": "Status Duplikasi",
+    "Similar Risk": "Risiko yang Mirip",
+    "Duplicate Score": "Skor Kemiripan",
+    "Appetite Status": "Status Appetite",
 }
 
 DEFAULT_WEB_QUERY = """Cari konteks terbaru yang relevan untuk risiko produk ParagonCorp/Paragon Technology and Innovation, khususnya Wardah, Make Over, Emina, Kahf, dan produk kosmetik/personal care Indonesia.
@@ -254,6 +258,8 @@ class EngineSettings:
     model: str
     reasoning_effort: str
     fallback_to_rules: bool
+    draft_risk_count: int
+    risk_appetite: int
 
 
 def clean_text(value: str) -> str:
@@ -417,6 +423,10 @@ def init_local_db() -> None:
                 kri TEXT,
                 response TEXT,
                 analysis_engine TEXT,
+                duplicate_status TEXT,
+                similar_risk TEXT,
+                duplicate_score INTEGER,
+                appetite_status TEXT,
                 review_decision TEXT NOT NULL,
                 review_note TEXT,
                 register_status TEXT NOT NULL,
@@ -424,6 +434,19 @@ def init_local_db() -> None:
             )
             """
         )
+        existing_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(risk_reviews)").fetchall()
+        }
+        migrations = {
+            "duplicate_status": "ALTER TABLE risk_reviews ADD COLUMN duplicate_status TEXT",
+            "similar_risk": "ALTER TABLE risk_reviews ADD COLUMN similar_risk TEXT",
+            "duplicate_score": "ALTER TABLE risk_reviews ADD COLUMN duplicate_score INTEGER",
+            "appetite_status": "ALTER TABLE risk_reviews ADD COLUMN appetite_status TEXT",
+        }
+        for column, statement in migrations.items():
+            if column not in existing_columns:
+                conn.execute(statement)
 
 
 def decision_to_status(decision: str) -> str:
@@ -434,17 +457,28 @@ def decision_to_status(decision: str) -> str:
     return "Perlu Review Ulang"
 
 
+def status_for_review_row(row: pd.Series) -> str:
+    duplicate_status = str(row.get("Duplicate Status", "Unik"))
+    if row.get("Review Decision") == "Setuju" and duplicate_status != "Unik":
+        return "Potensi Duplikat - Tidak Masuk Register"
+    return decision_to_status(str(row.get("Review Decision", "Review Ulang")))
+
+
 def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
     init_local_db()
     batch_id = datetime.now().strftime("%Y%m%d%H%M%S")
     registered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     counts = {decision: 0 for decision in REVIEW_DECISIONS}
+    counts["Duplikat"] = 0
 
     with db_connection() as conn:
         for _, row in normalize_risk_dataframe(df).iterrows():
             decision = row.get("Review Decision", "Review Ulang")
             if decision not in REVIEW_DECISIONS:
                 decision = "Review Ulang"
+            register_status = status_for_review_row(row)
+            if register_status == "Potensi Duplikat - Tidak Masuk Register":
+                counts["Duplikat"] += 1
             counts[decision] += 1
             conn.execute(
                 """
@@ -452,8 +486,9 @@ def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
                     batch_id, risk_theme, owner, risk_statement, likelihood, impact,
                     risk_score, level, relevance, velocity, confidence, internal_evidence,
                     external_evidence, recommended_controls, kri, response, analysis_engine,
+                    duplicate_status, similar_risk, duplicate_score, appetite_status,
                     review_decision, review_note, register_status, registered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -473,9 +508,13 @@ def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
                     row.get("KRI", ""),
                     row.get("Response", ""),
                     row.get("Analysis Engine", ""),
+                    row.get("Duplicate Status", "Unik"),
+                    row.get("Similar Risk", "-"),
+                    int(row.get("Duplicate Score", 0) or 0),
+                    row.get("Appetite Status", ""),
                     decision,
                     row.get("Review Note", ""),
-                    decision_to_status(decision),
+                    register_status,
                     registered_at,
                 ),
             )
@@ -506,6 +545,10 @@ def load_review_database() -> pd.DataFrame:
                 kri AS "KRI",
                 response AS "Response",
                 analysis_engine AS "Analysis Engine",
+                COALESCE(duplicate_status, 'Unik') AS "Duplicate Status",
+                COALESCE(similar_risk, '-') AS "Similar Risk",
+                COALESCE(duplicate_score, 0) AS "Duplicate Score",
+                COALESCE(appetite_status, '') AS "Appetite Status",
                 review_decision AS "Review Decision",
                 review_note AS "Review Note",
                 register_status AS "Register Status",
@@ -674,6 +717,7 @@ def analyze_risks(
     internal_sources: list[TextSource],
     external_signals: list[dict[str, Any]],
     min_relevance: int,
+    max_risks: int | None = None,
 ) -> pd.DataFrame:
     internal_text = "\n".join(source.text for source in internal_sources)
     external_text = "\n".join(signal["signal"] for signal in external_signals)
@@ -735,8 +779,10 @@ def analyze_risks(
     if not rows:
         return pd.DataFrame(columns=result_columns())
 
-    df = pd.DataFrame(rows)
-    return df.sort_values(["Risk Score", "Relevance"], ascending=False).reset_index(drop=True)
+    df = pd.DataFrame(rows).sort_values(["Risk Score", "Relevance"], ascending=False).reset_index(drop=True)
+    if max_risks:
+        df = df.head(max_risks).reset_index(drop=True)
+    return df
 
 
 def truncate_text(value: str, limit: int) -> str:
@@ -840,11 +886,12 @@ def analyze_llm_risks(
         executive_summary: str
         risks: list[LLMRiskItem]
 
-    baseline_df = analyze_risks(internal_sources, external_signals, min_relevance)
+    baseline_df = analyze_risks(internal_sources, external_signals, min_relevance, settings.draft_risk_count)
     context = build_llm_context(internal_sources, external_signals, baseline_df)
     user_prompt = f"""
 Buat draft risk register AI-Augmented ERM untuk risiko produk Paragon.
-Kembalikan 4-8 risiko material. Prioritaskan risiko dengan evidence jelas dan relevance score >= {min_relevance}.
+Kembalikan maksimal {settings.draft_risk_count} risiko material. Prioritaskan risiko dengan evidence jelas dan relevance score >= {min_relevance}.
+Hindari risiko yang terlalu mirip satu sama lain; gabungkan risiko yang punya sebab, event, dampak, dan owner yang sama.
 
 Context:
 {context}
@@ -899,7 +946,7 @@ Context:
     df = pd.DataFrame(rows)
     if df.empty:
         return pd.DataFrame(columns=result_columns())
-    df = df.sort_values(["Risk Score", "Relevance"], ascending=False).reset_index(drop=True)
+    df = df.sort_values(["Risk Score", "Relevance"], ascending=False).head(settings.draft_risk_count).reset_index(drop=True)
     df.attrs["summary"] = parsed.executive_summary
     return df
 
@@ -924,6 +971,30 @@ def result_columns() -> list[str]:
     ]
 
 
+def matrix_risk_level(likelihood: int, impact: int) -> str:
+    score = likelihood * impact
+    if score >= 20:
+        return "High"
+    if score >= 15:
+        return "Med Hi"
+    if score >= 8:
+        return "Medium"
+    if score >= 4:
+        return "Low Med"
+    return "Low"
+
+
+def matrix_cell_class(likelihood: int, impact: int) -> str:
+    label = matrix_risk_level(likelihood, impact)
+    return {
+        "High": "matrix-high",
+        "Med Hi": "matrix-medhi",
+        "Medium": "matrix-medium",
+        "Low Med": "matrix-lowmed",
+        "Low": "matrix-low",
+    }[label]
+
+
 def build_heatmap(df: pd.DataFrame) -> pd.DataFrame:
     matrix = pd.DataFrame(0, index=[5, 4, 3, 2, 1], columns=[1, 2, 3, 4, 5])
     if df.empty:
@@ -933,6 +1004,87 @@ def build_heatmap(df: pd.DataFrame) -> pd.DataFrame:
     matrix.index.name = "Impact"
     matrix.columns.name = "Likelihood"
     return matrix
+
+
+def render_risk_matrix(df: pd.DataFrame, risk_appetite: int) -> None:
+    approved_df = normalize_risk_dataframe(df)
+    if "Review Decision" in approved_df.columns:
+        approved_df = approved_df[
+            (approved_df["Review Decision"] == "Setuju")
+            & (approved_df["Duplicate Status"] == "Unik")
+        ].copy()
+
+    counts: dict[tuple[int, int], list[str]] = {}
+    for _, row in approved_df.iterrows():
+        likelihood = int(row["Likelihood"])
+        impact = int(row["Impact"])
+        counts.setdefault((likelihood, impact), []).append(str(row["Risk Theme"]))
+
+    header_cells = "".join(f"<th>{impact}</th>" for impact in range(1, 6))
+    rows = []
+    likelihood_labels = {
+        5: "Very Likely",
+        4: "Likely",
+        3: "Possible",
+        2: "Unlikely",
+        1: "Very Unlikely",
+    }
+    impact_labels = {
+        1: "Negligible",
+        2: "Minor",
+        3: "Moderate",
+        4: "Significant",
+        5: "Severe",
+    }
+    for likelihood in range(5, 0, -1):
+        cells = []
+        for impact in range(1, 6):
+            themes = counts.get((likelihood, impact), [])
+            score = likelihood * impact
+            over_appetite = score > risk_appetite
+            count = len(themes)
+            title = "<br>".join(themes[:4]) if themes else ""
+            appetite_badge = '<span class="appetite-dot">!</span>' if over_appetite else ""
+            cells.append(
+                f'<td class="{matrix_cell_class(likelihood, impact)}" title="{title}">'
+                f'<div class="matrix-count">{count}</div>'
+                f'<div class="matrix-label">{matrix_risk_level(likelihood, impact)} {appetite_badge}</div>'
+                f"</td>"
+            )
+        rows.append(
+            f'<tr><th class="axis-label">{likelihood}<span>{likelihood_labels[likelihood]}</span></th>'
+            + "".join(cells)
+            + "</tr>"
+        )
+
+    impact_header = "".join(
+        f'<div><strong>{idx}</strong><span>{label}</span></div>'
+        for idx, label in impact_labels.items()
+    )
+    st.markdown(
+        f"""
+        <div class="matrix-wrap">
+            <div class="matrix-top-axis">Impact <span>{impact_header}</span></div>
+            <div class="matrix-body">
+                <div class="matrix-side-axis">Likelihood</div>
+                <table class="risk-matrix">
+                    <thead><tr><th></th>{header_cells}</tr></thead>
+                    <tbody>{''.join(rows)}</tbody>
+                </table>
+            </div>
+            <div class="matrix-legend">
+                <span class="legend-item matrix-low">Low</span>
+                <span class="legend-item matrix-lowmed">Low Med</span>
+                <span class="legend-item matrix-medium">Medium</span>
+                <span class="legend-item matrix-medhi">Med Hi</span>
+                <span class="legend-item matrix-high">High</span>
+                <span class="legend-note">Risk appetite: skor <= {risk_appetite}. Tanda ! berarti di atas appetite.</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.caption("Risk matrix hanya menghitung risiko yang diberi keputusan `Setuju` dan tidak terindikasi duplikat.")
 
 
 def style_level(value: str) -> str:
@@ -953,7 +1105,7 @@ def dataframe_column_config(columns: list[str]) -> dict[str, Any]:
             config[column] = st.column_config.SelectboxColumn(label, options=REVIEW_DECISIONS, required=True)
         elif column in {"Likelihood", "Impact", "Relevance"}:
             config[column] = st.column_config.NumberColumn(label, min_value=1, max_value=5, step=1)
-        elif column == "Risk Score":
+        elif column in {"Risk Score", "Duplicate Score"}:
             config[column] = st.column_config.NumberColumn(label)
         else:
             config[column] = st.column_config.TextColumn(label)
@@ -972,10 +1124,19 @@ def normalize_risk_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         normalized["Review Decision"] = "Review Ulang"
     if "Review Note" not in normalized.columns:
         normalized["Review Note"] = ""
+    for column, default in {
+        "Duplicate Status": "Unik",
+        "Similar Risk": "-",
+        "Duplicate Score": 0,
+        "Appetite Status": "",
+    }.items():
+        if column not in normalized.columns:
+            normalized[column] = default
 
     for column in ["Likelihood", "Impact", "Relevance"]:
         normalized[column] = pd.to_numeric(normalized[column], errors="coerce").fillna(1)
         normalized[column] = normalized[column].map(lambda value: clamp(value, 1, 5))
+    normalized["Duplicate Score"] = pd.to_numeric(normalized["Duplicate Score"], errors="coerce").fillna(0).astype(int)
 
     normalized["Risk Score"] = normalized["Likelihood"] * normalized["Impact"]
     normalized["Level"] = normalized["Risk Score"].map(risk_level)
@@ -990,6 +1151,10 @@ def editable_columns(df: pd.DataFrame) -> list[str]:
     columns = [
         "Review Decision",
         "Review Note",
+        "Duplicate Status",
+        "Similar Risk",
+        "Duplicate Score",
+        "Appetite Status",
         "Risk Theme",
         "Owner",
         "Likelihood",
@@ -1060,10 +1225,13 @@ def render_empty_state() -> None:
 
 def render_decision_summary(df: pd.DataFrame) -> None:
     counts = df["Review Decision"].value_counts().to_dict() if "Review Decision" in df.columns else {}
+    duplicate_status = df.get("Duplicate Status", pd.Series(dtype=str)).fillna("Unik")
+    duplicate_count = int((duplicate_status != "Unik").sum())
     cards = [
         ("Setuju", counts.get("Setuju", 0), "Masuk Risk Register", "approved"),
         ("Review Ulang", counts.get("Review Ulang", 0), "Butuh klarifikasi", "review"),
         ("Tolak", counts.get("Tolak", 0), "Tidak dimasukkan", "rejected"),
+        ("Potensi Duplikat", duplicate_count, "Tidak masuk otomatis", "duplicate"),
     ]
     html = "\n".join(
         (
@@ -1076,6 +1244,107 @@ def render_decision_summary(df: pd.DataFrame) -> None:
         for label, count, copy, css_class in cards
     )
     st.markdown(f'<div class="decision-grid">{html}</div>', unsafe_allow_html=True)
+
+
+def risk_tokens(value: str) -> set[str]:
+    stopwords = {
+        "dan",
+        "atau",
+        "yang",
+        "dengan",
+        "risiko",
+        "produk",
+        "paragon",
+        "dapat",
+        "pada",
+        "untuk",
+        "karena",
+        "dari",
+        "ke",
+        "di",
+        "atas",
+        "serta",
+        "dalam",
+    }
+    words = re.findall(r"[a-zA-Z0-9]+", value.lower())
+    return {word for word in words if len(word) > 2 and word not in stopwords}
+
+
+def similarity_score(left: str, right: str) -> int:
+    left_tokens = risk_tokens(left)
+    right_tokens = risk_tokens(right)
+    if not left_tokens or not right_tokens:
+        return 0
+    score = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+    return int(round(score * 100))
+
+
+def risk_signature(row: pd.Series) -> str:
+    return f"{row.get('Risk Theme', '')} {row.get('Risk Statement', '')} {row.get('Owner', '')}"
+
+
+def apply_appetite_status(df: pd.DataFrame, risk_appetite: int) -> pd.DataFrame:
+    result = normalize_risk_dataframe(df)
+    result["Appetite Status"] = result["Risk Score"].map(
+        lambda score: "Di atas appetite" if int(score) > risk_appetite else "Dalam appetite"
+    )
+    return result
+
+
+def apply_duplicate_analysis(df: pd.DataFrame, risk_appetite: int) -> pd.DataFrame:
+    result = apply_appetite_status(df, risk_appetite)
+    approved_database = load_review_database()
+    if not approved_database.empty:
+        approved_database = approved_database[
+            (approved_database["Review Decision"] == "Setuju")
+            & (approved_database["Register Status"] == "Masuk Risk Register")
+        ].copy()
+
+    duplicate_statuses: list[str] = []
+    similar_risks: list[str] = []
+    duplicate_scores: list[int] = []
+    seen_signatures: list[tuple[str, str]] = []
+
+    for _, row in result.iterrows():
+        current_signature = risk_signature(row)
+        best_status = "Unik"
+        best_name = "-"
+        best_score = 0
+
+        if not approved_database.empty:
+            for _, existing in approved_database.iterrows():
+                score = similarity_score(current_signature, risk_signature(existing))
+                if score > best_score:
+                    best_score = score
+                    best_name = str(existing.get("Risk Theme", "-"))
+                    best_status = "Mirip risk register"
+
+        for seen_name, seen_signature in seen_signatures:
+            score = similarity_score(current_signature, seen_signature)
+            if score > best_score:
+                best_score = score
+                best_name = seen_name
+                best_status = "Mirip draft lain"
+
+        if best_score < 58:
+            best_status = "Unik"
+            best_name = "-"
+
+        duplicate_statuses.append(best_status)
+        similar_risks.append(best_name)
+        duplicate_scores.append(best_score if best_status != "Unik" else 0)
+        seen_signatures.append((str(row.get("Risk Theme", "-")), current_signature))
+
+    result["Duplicate Status"] = duplicate_statuses
+    result["Similar Risk"] = similar_risks
+    result["Duplicate Score"] = duplicate_scores
+    duplicate_mask = result["Duplicate Status"] != "Unik"
+    untouched_decision = result["Review Decision"].fillna("").isin(["", "Setuju", "Review Ulang"])
+    result.loc[duplicate_mask & untouched_decision, "Review Decision"] = "Review Ulang"
+    result.loc[duplicate_mask & (result["Review Note"].fillna("") == ""), "Review Note"] = (
+        "Potensi duplikat; cek risiko yang mirip sebelum disetujui."
+    )
+    return result
 
 
 def render_header() -> None:
@@ -1312,7 +1581,7 @@ def render_header() -> None:
         }
         .decision-grid {
             display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
             gap: .7rem;
             margin: .65rem 0 .85rem;
         }
@@ -1325,6 +1594,7 @@ def render_header() -> None:
         .decision-approved {border-left: 4px solid var(--rsm-green);}
         .decision-review {border-left: 4px solid var(--rsm-amber);}
         .decision-rejected {border-left: 4px solid var(--rsm-red);}
+        .decision-duplicate {border-left: 4px solid var(--rsm-blue);}
         .decision-count {
             font-size: 1.4rem;
             color: var(--rsm-ink);
@@ -1340,6 +1610,125 @@ def render_header() -> None:
             color: #60717B;
             font-size: .8rem;
             margin-top: .1rem;
+        }
+        .matrix-wrap {
+            background: white;
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            padding: 1rem;
+            box-shadow: 0 6px 18px rgba(38,50,56,.05);
+        }
+        .matrix-top-axis {
+            margin-left: 110px;
+            color: var(--rsm-ink);
+            font-weight: 850;
+            text-align: center;
+            margin-bottom: .45rem;
+        }
+        .matrix-top-axis > span {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: .25rem;
+            margin-top: .35rem;
+            color: #4F5F68;
+            font-size: .72rem;
+            font-weight: 650;
+        }
+        .matrix-top-axis span span {
+            display: block;
+            font-weight: 500;
+            color: #6B7880;
+        }
+        .matrix-body {
+            display: grid;
+            grid-template-columns: 34px 1fr;
+            gap: .45rem;
+            align-items: stretch;
+        }
+        .matrix-side-axis {
+            writing-mode: vertical-rl;
+            transform: rotate(180deg);
+            text-align: center;
+            font-weight: 850;
+            color: var(--rsm-ink);
+            letter-spacing: .04rem;
+        }
+        .risk-matrix {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+            overflow: hidden;
+            border-radius: 6px;
+        }
+        .risk-matrix th,
+        .risk-matrix td {
+            border: 1px solid #34424A;
+            text-align: center;
+            height: 82px;
+        }
+        .risk-matrix thead th {
+            background: #FFFFFF;
+            color: #4E5B63;
+            height: 38px;
+            font-weight: 850;
+        }
+        .axis-label {
+            background: #FFFFFF;
+            color: var(--rsm-ink);
+            width: 110px;
+            font-size: 1rem;
+        }
+        .axis-label span {
+            display: block;
+            font-size: .68rem;
+            color: #6B7880;
+            font-weight: 600;
+        }
+        .matrix-count {
+            font-size: 1.28rem;
+            font-weight: 900;
+            line-height: 1;
+        }
+        .matrix-label {
+            font-size: .75rem;
+            font-weight: 800;
+            margin-top: .28rem;
+        }
+        .matrix-low {background: #00B050; color: #FFFFFF;}
+        .matrix-lowmed {background: #92D050; color: #102A16;}
+        .matrix-medium {background: #FFFF00; color: #1F2933;}
+        .matrix-medhi {background: #FFC000; color: #1F2933;}
+        .matrix-high {background: #FF0000; color: #FFFFFF;}
+        .appetite-dot {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 18px;
+            height: 18px;
+            margin-left: .2rem;
+            border-radius: 50%;
+            background: rgba(255,255,255,.92);
+            color: #B42318;
+            font-weight: 900;
+        }
+        .matrix-legend {
+            display: flex;
+            gap: .45rem;
+            flex-wrap: wrap;
+            align-items: center;
+            margin-top: .8rem;
+        }
+        .legend-item {
+            border: 1px solid rgba(0,0,0,.18);
+            border-radius: 4px;
+            padding: .18rem .45rem;
+            font-size: .74rem;
+            font-weight: 800;
+        }
+        .legend-note {
+            color: #60717B;
+            font-size: .82rem;
+            margin-left: .25rem;
         }
         .risk-note {
             border-left: 5px solid var(--rsm-green);
@@ -1439,6 +1828,16 @@ def render_sidebar() -> tuple[int, bool, EngineSettings]:
                 st.success("Encrypted API key lokal dihapus.")
             st.caption("Status file: " + ("tersimpan" if encrypted_key_exists() else "belum ada"))
 
+        with st.expander("Parameter draft", expanded=True):
+            draft_risk_count = st.slider("Jumlah risiko yang digenerate", 3, 10, 6)
+            risk_appetite = st.slider(
+                "Risk appetite maksimum",
+                1,
+                25,
+                12,
+                help="Risiko dengan skor di atas angka ini ditandai sebagai di atas appetite.",
+            )
+
         with st.expander("Advanced", expanded=False):
             min_relevance = st.slider("Minimum relevance score", 1, 5, 2)
             show_method = st.toggle("Tampilkan metode scoring", value=False)
@@ -1466,6 +1865,8 @@ def render_sidebar() -> tuple[int, bool, EngineSettings]:
         model=st.session_state["openai_model"],
         reasoning_effort=reasoning_effort,
         fallback_to_rules=fallback_to_rules,
+        draft_risk_count=draft_risk_count,
+        risk_appetite=risk_appetite,
     )
     return min_relevance, show_method, settings
 
@@ -1593,16 +1994,21 @@ def render_methodology() -> None:
         )
 
 
-def render_results(df: pd.DataFrame, internal_sources: list[TextSource], external_signals: list[dict[str, Any]]) -> None:
+def render_results(
+    df: pd.DataFrame,
+    internal_sources: list[TextSource],
+    external_signals: list[dict[str, Any]],
+    risk_appetite: int,
+) -> None:
     st.divider()
     render_section_header("04", "Draft Analisis Risiko", "Review dan edit hasil AI sebelum menyimpan keputusan ke database lokal.")
 
     if df.empty:
         render_empty_state()
-        render_saved_register()
+        render_saved_register(risk_appetite)
         return
 
-    df = normalize_risk_dataframe(df)
+    df = apply_duplicate_analysis(df, risk_appetite)
     extreme_high = int(df["Level"].isin(["Extreme", "High"]).sum())
     top_score = int(df["Risk Score"].max())
     source_count = len(internal_sources) + len(external_signals)
@@ -1627,17 +2033,20 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
         unsafe_allow_html=True,
     )
 
-    st.caption("Pilih keputusan review untuk setiap risiko, lalu simpan. Hanya risiko `Setuju` yang masuk daftar Risk Register.")
+    st.caption(
+        "Pilih keputusan review untuk setiap risiko, lalu simpan. "
+        "Hanya risiko `Setuju` yang unik/tidak duplikat yang masuk daftar Risk Register."
+    )
     edited_df = st.data_editor(
         df[editable_columns(df)],
         key="draft_editor",
         width="stretch",
         hide_index=True,
         num_rows="dynamic",
-        disabled=["Risk Score", "Level"],
+        disabled=["Risk Score", "Level", "Duplicate Status", "Similar Risk", "Duplicate Score", "Appetite Status"],
         column_config=dataframe_column_config(editable_columns(df)),
     )
-    edited_df = normalize_risk_dataframe(edited_df)
+    edited_df = apply_appetite_status(edited_df, risk_appetite)
     st.session_state["edited_draft_df"] = edited_df
     render_decision_summary(edited_df)
 
@@ -1647,7 +2056,8 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
         st.success(
             "Keputusan tersimpan ke database lokal "
             f"(`{LOCAL_DB_FILE.name}`), batch {batch_id}. "
-            f"Setuju: {counts['Setuju']}, Review ulang: {counts['Review Ulang']}, Tolak: {counts['Tolak']}."
+            f"Setuju: {counts['Setuju']}, Review ulang: {counts['Review Ulang']}, "
+            f"Tolak: {counts['Tolak']}, Duplikat diblokir: {counts['Duplikat']}."
         )
     if action_cols[1].button("Kosongkan Draft", width="stretch"):
         st.session_state.pop("risk_df", None)
@@ -1675,9 +2085,7 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
                 st.write(row["External Evidence"])
 
     with tab2:
-        matrix = build_heatmap(edited_df)
-        st.dataframe(matrix, width="stretch")
-        st.caption("Angka di cell menunjukkan jumlah risk themes pada kombinasi likelihood-impact.")
+        render_risk_matrix(edited_df, risk_appetite)
 
     with tab3:
         response_cols = ["Risk Theme", "Owner", "Recommended Controls", "KRI", "Response"]
@@ -1688,10 +2096,10 @@ def render_results(df: pd.DataFrame, internal_sources: list[TextSource], externa
             column_config=dataframe_column_config(response_cols),
         )
 
-    render_saved_register()
+    render_saved_register(risk_appetite)
 
 
-def render_saved_register() -> None:
+def render_saved_register(risk_appetite: int) -> None:
     database_df = load_review_database()
     st.divider()
     render_section_header("05", "Risk Register", "Risiko yang disetujui masuk register, sementara keputusan lain tersimpan sebagai riwayat review.")
@@ -1699,7 +2107,10 @@ def render_saved_register() -> None:
         st.caption("Belum ada risiko yang disimpan. Review draft dulu, lalu klik Simpan Keputusan Review.")
         return
 
-    approved_df = database_df[database_df["Review Decision"] == "Setuju"].copy()
+    approved_df = database_df[
+        (database_df["Review Decision"] == "Setuju")
+        & (database_df["Register Status"] == "Masuk Risk Register")
+    ].copy()
     review_df = database_df[database_df["Review Decision"] == "Review Ulang"].copy()
     rejected_df = database_df[database_df["Review Decision"] == "Tolak"].copy()
 
@@ -1790,12 +2201,22 @@ def main() -> None:
                         settings,
                     )
                 else:
-                    st.session_state["risk_df"] = analyze_risks(internal_sources, combined_external_signals, min_relevance)
+                    st.session_state["risk_df"] = analyze_risks(
+                        internal_sources,
+                        combined_external_signals,
+                        min_relevance,
+                        settings.draft_risk_count,
+                    )
                     st.session_state["risk_df"].attrs["summary"] = "Mesin aturan offline digunakan untuk draft awal."
         except Exception as exc:
             if settings.fallback_to_rules:
                 st.warning(f"Mode LLM gagal: {exc}. Menggunakan mesin aturan offline sebagai fallback.")
-                st.session_state["risk_df"] = analyze_risks(internal_sources, combined_external_signals, min_relevance)
+                st.session_state["risk_df"] = analyze_risks(
+                    internal_sources,
+                    combined_external_signals,
+                    min_relevance,
+                    settings.draft_risk_count,
+                )
                 st.session_state["risk_df"].attrs["summary"] = "Fallback mesin aturan offline digunakan karena mode LLM gagal."
             else:
                 st.error(str(exc))
@@ -1807,6 +2228,7 @@ def main() -> None:
         st.session_state.get("risk_df", pd.DataFrame(columns=result_columns())),
         st.session_state.get("sources", internal_sources),
         st.session_state.get("signals", combined_external_signals),
+        settings.risk_appetite,
     )
 
 
