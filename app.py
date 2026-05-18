@@ -1,0 +1,1572 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+
+APP_TITLE = "Paragon Product Risk Intelligence"
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+APP_DIR = Path(__file__).resolve().parent
+LOCAL_SECRET_DIR = APP_DIR / ".erm_local"
+LOCAL_SECRET_FILE = LOCAL_SECRET_DIR / "openai_api_key.enc.json"
+LOCAL_DB_FILE = LOCAL_SECRET_DIR / "risk_register.sqlite3"
+MAX_PROMPT_CHARS = 22000
+REVIEW_DECISIONS = ["Review Ulang", "Setuju", "Tolak"]
+
+COLUMN_LABELS = {
+    "Risk Theme": "Tema Risiko",
+    "Analysis Engine": "Mesin Analisis",
+    "Owner": "Pemilik Risiko",
+    "Risk Statement": "Pernyataan Risiko",
+    "Likelihood": "Likelihood",
+    "Impact": "Impact",
+    "Risk Score": "Skor Risiko",
+    "Level": "Level",
+    "Relevance": "Relevansi",
+    "Velocity": "Kecepatan",
+    "Confidence": "Keyakinan",
+    "Internal Evidence": "Evidence Internal",
+    "External Evidence": "Evidence Eksternal",
+    "Recommended Controls": "Kontrol yang Disarankan",
+    "KRI": "KRI",
+    "Response": "Respons Risiko",
+    "Register Status": "Status Register",
+    "Registered At": "Waktu Masuk Register",
+    "Review Decision": "Keputusan Review",
+    "Review Note": "Catatan Review",
+    "Database ID": "ID Database",
+    "Batch ID": "Batch Review",
+}
+
+DEFAULT_WEB_QUERY = """Cari konteks terbaru yang relevan untuk risiko produk ParagonCorp/Paragon Technology and Innovation, khususnya Wardah, Make Over, Emina, Kahf, dan produk kosmetik/personal care Indonesia.
+Fokus pada:
+1. aturan BPOM kosmetik, klaim produk, label, notifikasi, bahan kosmetik;
+2. halal BPJPH/MUI dan dokumen pemasok;
+3. tren industri kosmetik Indonesia, social media, reputasi brand;
+4. harga minyak/petrochemical, resin plastik, surfactant, fragrance, packaging;
+5. geopolitik/perang/logistik yang memengaruhi bahan baku impor.
+Buat ringkasan yang hanya berisi konteks yang dapat memicu risiko produk."""
+
+
+SAMPLE_INTERNAL_DOCUMENT = """
+Laporan internal product risk Q4.
+
+Keluhan konsumen naik pada SKU sunscreen dan complexion karena perubahan tekstur,
+kemasan bocor, dan klaim manfaat yang perlu ditinjau ulang oleh tim regulatory.
+Beberapa batch produk color cosmetics memiliki yield di bawah target dan membutuhkan
+rework. Supplier fragrance dan active ingredient memberi informasi potensi keterlambatan
+lead time 3-5 minggu karena gangguan pengiriman internasional. Tim procurement juga
+melaporkan kenaikan harga resin plastik, surfactant, dan bahan turunan petrochemical.
+
+QA menemukan deviasi minor pada dokumentasi GMP di salah satu line filling. Tidak ada
+recall, tetapi tim quality meminta monitoring complaint rate, batch rejection, dan
+stability test untuk SKU prioritas. Tim halal compliance menandai kebutuhan pembaruan
+dokumen pemasok untuk beberapa bahan impor.
+"""
+
+
+SAMPLE_SIGNALS = [
+    {
+        "source": "Geopolitik",
+        "signal": "Konflik regional dan risiko perang mengganggu jalur logistik laut, menaikkan freight cost, dan memperpanjang lead time bahan baku impor.",
+        "severity": 4,
+    },
+    {
+        "source": "Komoditas",
+        "signal": "Harga minyak mentah dan turunan petrochemical naik, berpotensi menaikkan biaya resin plastik, surfactant, fragrance, dan packaging.",
+        "severity": 4,
+    },
+    {
+        "source": "Regulasi BPOM",
+        "signal": "BPOM memperketat evaluasi klaim kosmetik, label, izin edar, dan bahan tertentu pada produk personal care.",
+        "severity": 5,
+    },
+    {
+        "source": "Halal & pemasok",
+        "signal": "Perubahan persyaratan dokumen halal pemasok impor meningkatkan risiko keterlambatan approval material.",
+        "severity": 3,
+    },
+    {
+        "source": "Pasar & reputasi",
+        "signal": "Percakapan media sosial tentang iritasi kulit dan klaim sunscreen meningkat pada kategori beauty lokal.",
+        "severity": 3,
+    },
+]
+
+
+RISK_LIBRARY: dict[str, dict[str, Any]] = {
+    "Kepatuhan Regulasi dan BPOM": {
+        "owner": "Regulatory Affairs",
+        "base_impact": 5,
+        "keywords": [
+            "bpom",
+            "regulasi",
+            "aturan",
+            "izin edar",
+            "notifikasi",
+            "klaim",
+            "label",
+            "bahan tertentu",
+            "bahan dilarang",
+            "sanksi",
+            "approval",
+            "compliance",
+        ],
+        "risk_statement": "Perubahan atau pengetatan aturan produk dapat membuat klaim, label, izin edar, atau formula tidak lagi sesuai persyaratan.",
+        "controls": "Regulatory watchlist, legal review klaim, gap assessment formula-label, dan approval gate sebelum launch atau relaunch.",
+        "kri": "Jumlah perubahan regulasi relevan, SLA approval BPOM, temuan label/claim review, SKU dengan dokumen izin edar mendekati expiry.",
+        "response": "Mitigate: lakukan impact assessment per SKU dan prioritaskan produk dengan penjualan tinggi atau klaim sensitif.",
+    },
+    "Volatilitas Harga Bahan Baku": {
+        "owner": "Procurement dan Finance",
+        "base_impact": 4,
+        "keywords": [
+            "harga minyak",
+            "minyak",
+            "petrochemical",
+            "resin",
+            "surfactant",
+            "fragrance",
+            "packaging",
+            "bahan baku",
+            "cogs",
+            "biaya",
+            "inflasi",
+            "komoditas",
+        ],
+        "risk_statement": "Kenaikan harga komoditas dan bahan turunan minyak dapat menekan margin produk dan mengganggu rencana harga.",
+        "controls": "Supplier hedging, dual sourcing, formula cost review, should-cost model, dan approval deviasi margin.",
+        "kri": "Harga minyak, indeks resin plastik, purchase price variance, margin per SKU, coverage kontrak bahan strategis.",
+        "response": "Mitigate/transfer: aktifkan alternatif supplier, renegosiasi kontrak, dan simulasi pricing atau pack-size.",
+    },
+    "Gangguan Rantai Pasok": {
+        "owner": "Supply Chain",
+        "base_impact": 4,
+        "keywords": [
+            "perang",
+            "konflik",
+            "logistik",
+            "lead time",
+            "pengiriman",
+            "freight",
+            "supplier",
+            "keterlambatan",
+            "impor",
+            "stockout",
+            "distribusi",
+            "dc",
+        ],
+        "risk_statement": "Gangguan geopolitik, jalur pengiriman, atau pemasok dapat membuat bahan dan produk terlambat tersedia.",
+        "controls": "Safety stock untuk material kritikal, supplier risk rating, alternate lane, dan weekly exception meeting.",
+        "kri": "Supplier OTIF, lead time variance, inventory days of cover, freight cost index, material shortage incidents.",
+        "response": "Mitigate: tetapkan buffer material kritikal dan scenario plan untuk SKU prioritas.",
+    },
+    "Kualitas dan Keamanan Produk": {
+        "owner": "Quality Assurance",
+        "base_impact": 5,
+        "keywords": [
+            "qa",
+            "quality",
+            "gmp",
+            "cpkb",
+            "deviasi",
+            "batch",
+            "yield",
+            "rework",
+            "recall",
+            "complaint",
+            "keluhan",
+            "iritasi",
+            "stability",
+            "rejection",
+            "kontaminasi",
+        ],
+        "risk_statement": "Deviasi kualitas, complaint, atau potensi keamanan produk dapat memicu investigasi, recall, atau pembatasan penjualan.",
+        "controls": "Trend complaint, CAPA, release gate berbasis risiko, stability monitoring, dan QA escalation untuk batch prioritas.",
+        "kri": "Complaint rate per million units, batch rejection, deviation aging, CAPA overdue, hasil stability test kritikal.",
+        "response": "Mitigate: buka investigasi QA untuk sinyal high severity dan lakukan containment pada SKU terdampak.",
+    },
+    "Kepatuhan Halal dan Etika": {
+        "owner": "Halal Assurance dan Regulatory",
+        "base_impact": 4,
+        "keywords": [
+            "halal",
+            "bpjph",
+            "mui",
+            "sertifikasi",
+            "dokumen pemasok",
+            "bahan impor",
+            "traceability",
+            "pemasok impor",
+        ],
+        "risk_statement": "Keterlambatan atau ketidaksesuaian dokumen halal dapat menghambat penggunaan material dan peluncuran produk.",
+        "controls": "Halal document tracker, supplier onboarding checklist, traceability review, dan early renewal reminder.",
+        "kri": "Material tanpa dokumen halal valid, renewal overdue, lead time approval halal, supplier document completeness.",
+        "response": "Mitigate: freeze material berisiko tinggi sampai dokumen lengkap atau gunakan alternatif material tersertifikasi.",
+    },
+    "Reputasi Brand dan Kepercayaan Pasar": {
+        "owner": "Brand, Corporate Communication, dan CX",
+        "base_impact": 4,
+        "keywords": [
+            "media sosial",
+            "viral",
+            "reputasi",
+            "brand",
+            "klaim manfaat",
+            "sunscreen",
+            "iritasi",
+            "review negatif",
+            "konsumen",
+            "beauty lokal",
+            "complaint",
+        ],
+        "risk_statement": "Isu konsumen, klaim produk, atau percakapan negatif dapat menurunkan kepercayaan pasar pada brand.",
+        "controls": "Social listening, claim substantiation pack, response playbook, dan eskalasi cepat ke QA-Regulatory.",
+        "kri": "Negative sentiment ratio, volume complaint per brand, top issue velocity, response time, share of negative mentions.",
+        "response": "Mitigate: siapkan holding statement berbasis fakta dan sinkronkan investigasi QA dengan komunikasi brand.",
+    },
+}
+
+
+@dataclass
+class TextSource:
+    name: str
+    text: str
+    source_type: str
+
+
+@dataclass
+class EngineSettings:
+    engine: str
+    api_key: str
+    model: str
+    reasoning_effort: str
+    fallback_to_rules: bool
+
+
+def clean_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def split_sentences(text: str) -> list[str]:
+    chunks = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return [clean_text(chunk) for chunk in chunks if len(clean_text(chunk)) > 20]
+
+
+def keyword_hits(text: str, keywords: list[str]) -> int:
+    lower_text = text.lower()
+    total = 0
+    for keyword in keywords:
+        pattern = r"\b" + re.escape(keyword.lower()) + r"\b"
+        total += len(re.findall(pattern, lower_text))
+    return total
+
+
+def extract_evidence(text: str, keywords: list[str], limit: int = 3) -> list[str]:
+    evidence: list[str] = []
+    for sentence in split_sentences(text):
+        lower_sentence = sentence.lower()
+        if any(keyword.lower() in lower_sentence for keyword in keywords):
+            evidence.append(sentence)
+        if len(evidence) >= limit:
+            break
+    return evidence
+
+
+def clamp(value: int | float, minimum: int, maximum: int) -> int:
+    return int(max(minimum, min(maximum, round(value))))
+
+
+def risk_level(score: int) -> str:
+    if score >= 20:
+        return "Extreme"
+    if score >= 15:
+        return "High"
+    if score >= 8:
+        return "Medium"
+    return "Low"
+
+
+def confidence_label(score: int) -> str:
+    if score >= 80:
+        return "High"
+    if score >= 60:
+        return "Medium"
+    return "Low"
+
+
+def encrypted_key_exists() -> bool:
+    return LOCAL_SECRET_FILE.exists()
+
+
+def load_cryptography() -> tuple[Any, Any, Any, Any]:
+    try:
+        from cryptography.fernet import Fernet, InvalidToken
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    except ImportError as exc:
+        raise RuntimeError("Install `cryptography` from requirements.txt to save encrypted API keys.") from exc
+    return Fernet, InvalidToken, hashes, PBKDF2HMAC
+
+
+def derive_fernet_key(passphrase: str, salt: bytes) -> bytes:
+    Fernet, InvalidToken, hashes, PBKDF2HMAC = load_cryptography()
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=390000,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+
+
+def save_api_key_encrypted(api_key: str, passphrase: str) -> None:
+    if not api_key.strip():
+        raise ValueError("API key belum diisi.")
+    if len(passphrase) < 8:
+        raise ValueError("Passphrase minimal 8 karakter.")
+
+    Fernet, InvalidToken, hashes, PBKDF2HMAC = load_cryptography()
+    salt = os.urandom(16)
+    fernet = Fernet(derive_fernet_key(passphrase, salt))
+    payload = {
+        "version": 1,
+        "salt": base64.urlsafe_b64encode(salt).decode("utf-8"),
+        "token": fernet.encrypt(api_key.encode("utf-8")).decode("utf-8"),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    LOCAL_SECRET_DIR.mkdir(parents=True, exist_ok=True)
+    LOCAL_SECRET_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_api_key_encrypted(passphrase: str) -> str:
+    if not LOCAL_SECRET_FILE.exists():
+        raise FileNotFoundError("Belum ada API key terenkripsi yang tersimpan.")
+    if not passphrase:
+        raise ValueError("Masukkan passphrase untuk membuka API key.")
+
+    Fernet, InvalidToken, hashes, PBKDF2HMAC = load_cryptography()
+    payload = json.loads(LOCAL_SECRET_FILE.read_text(encoding="utf-8"))
+    salt = base64.urlsafe_b64decode(payload["salt"].encode("utf-8"))
+    fernet = Fernet(derive_fernet_key(passphrase, salt))
+    try:
+        return fernet.decrypt(payload["token"].encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("Passphrase salah atau file API key terenkripsi rusak.") from exc
+
+
+def delete_encrypted_api_key() -> None:
+    if LOCAL_SECRET_FILE.exists():
+        LOCAL_SECRET_FILE.unlink()
+
+
+def mask_api_key(api_key: str) -> str:
+    if not api_key:
+        return "not set"
+    if len(api_key) <= 10:
+        return "set"
+    return f"{api_key[:7]}...{api_key[-4:]}"
+
+
+def streamlit_secret(key: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(key, default))
+    except Exception:
+        return default
+
+
+def db_connection() -> sqlite3.Connection:
+    LOCAL_SECRET_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(LOCAL_DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_local_db() -> None:
+    with db_connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS risk_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                risk_theme TEXT,
+                owner TEXT,
+                risk_statement TEXT,
+                likelihood INTEGER,
+                impact INTEGER,
+                risk_score INTEGER,
+                level TEXT,
+                relevance INTEGER,
+                velocity TEXT,
+                confidence TEXT,
+                internal_evidence TEXT,
+                external_evidence TEXT,
+                recommended_controls TEXT,
+                kri TEXT,
+                response TEXT,
+                analysis_engine TEXT,
+                review_decision TEXT NOT NULL,
+                review_note TEXT,
+                register_status TEXT NOT NULL,
+                registered_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def decision_to_status(decision: str) -> str:
+    if decision == "Setuju":
+        return "Masuk Risk Register"
+    if decision == "Tolak":
+        return "Ditolak"
+    return "Perlu Review Ulang"
+
+
+def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
+    init_local_db()
+    batch_id = datetime.now().strftime("%Y%m%d%H%M%S")
+    registered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    counts = {decision: 0 for decision in REVIEW_DECISIONS}
+
+    with db_connection() as conn:
+        for _, row in normalize_risk_dataframe(df).iterrows():
+            decision = row.get("Review Decision", "Review Ulang")
+            if decision not in REVIEW_DECISIONS:
+                decision = "Review Ulang"
+            counts[decision] += 1
+            conn.execute(
+                """
+                INSERT INTO risk_reviews (
+                    batch_id, risk_theme, owner, risk_statement, likelihood, impact,
+                    risk_score, level, relevance, velocity, confidence, internal_evidence,
+                    external_evidence, recommended_controls, kri, response, analysis_engine,
+                    review_decision, review_note, register_status, registered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    row.get("Risk Theme", ""),
+                    row.get("Owner", ""),
+                    row.get("Risk Statement", ""),
+                    int(row.get("Likelihood", 1)),
+                    int(row.get("Impact", 1)),
+                    int(row.get("Risk Score", 1)),
+                    row.get("Level", ""),
+                    int(row.get("Relevance", 1)),
+                    row.get("Velocity", ""),
+                    row.get("Confidence", ""),
+                    row.get("Internal Evidence", ""),
+                    row.get("External Evidence", ""),
+                    row.get("Recommended Controls", ""),
+                    row.get("KRI", ""),
+                    row.get("Response", ""),
+                    row.get("Analysis Engine", ""),
+                    decision,
+                    row.get("Review Note", ""),
+                    decision_to_status(decision),
+                    registered_at,
+                ),
+            )
+    return batch_id, counts
+
+
+def load_review_database() -> pd.DataFrame:
+    init_local_db()
+    with db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                id AS "Database ID",
+                batch_id AS "Batch ID",
+                risk_theme AS "Risk Theme",
+                owner AS "Owner",
+                risk_statement AS "Risk Statement",
+                likelihood AS "Likelihood",
+                impact AS "Impact",
+                risk_score AS "Risk Score",
+                level AS "Level",
+                relevance AS "Relevance",
+                velocity AS "Velocity",
+                confidence AS "Confidence",
+                internal_evidence AS "Internal Evidence",
+                external_evidence AS "External Evidence",
+                recommended_controls AS "Recommended Controls",
+                kri AS "KRI",
+                response AS "Response",
+                analysis_engine AS "Analysis Engine",
+                review_decision AS "Review Decision",
+                review_note AS "Review Note",
+                register_status AS "Register Status",
+                registered_at AS "Registered At"
+            FROM risk_reviews
+            ORDER BY id DESC
+            """
+        ).fetchall()
+    return pd.DataFrame([dict(row) for row in rows])
+
+
+def clear_review_database() -> None:
+    init_local_db()
+    with db_connection() as conn:
+        conn.execute("DELETE FROM risk_reviews")
+
+
+def read_uploaded_file(uploaded_file: Any) -> TextSource:
+    name = uploaded_file.name
+    suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    raw = uploaded_file.read()
+
+    if suffix in {"txt", "md"}:
+        text = raw.decode("utf-8", errors="ignore")
+    elif suffix == "csv":
+        df = pd.read_csv(io.BytesIO(raw))
+        text = df.to_csv(index=False)
+    elif suffix == "pdf":
+        text = read_pdf(raw)
+    elif suffix == "docx":
+        text = read_docx(raw)
+    else:
+        text = raw.decode("utf-8", errors="ignore")
+
+    return TextSource(name=name, text=clean_text(text), source_type="Internal")
+
+
+def read_pdf(raw: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return "PDF uploaded, but pypdf is not installed. Install requirements.txt to parse PDF."
+
+    reader = PdfReader(io.BytesIO(raw))
+    pages = [page.extract_text() or "" for page in reader.pages]
+    return "\n".join(pages)
+
+
+def read_docx(raw: bytes) -> str:
+    try:
+        from docx import Document
+    except ImportError:
+        return "DOCX uploaded, but python-docx is not installed. Install requirements.txt to parse DOCX."
+
+    document = Document(io.BytesIO(raw))
+    paragraphs = [paragraph.text for paragraph in document.paragraphs]
+    return "\n".join(paragraphs)
+
+
+def parse_external_text(value: str) -> list[dict[str, Any]]:
+    signals: list[dict[str, Any]] = []
+    for line in value.splitlines():
+        line = clean_text(line)
+        if not line:
+            continue
+        severity_match = re.search(r"\[(\d)\]", line)
+        severity = int(severity_match.group(1)) if severity_match else 3
+        signals.append({"source": "Manual external signal", "signal": line, "severity": severity})
+    return signals
+
+
+def obj_get(value: Any, key: str, default: Any = None) -> Any:
+    if isinstance(value, dict):
+        return value.get(key, default)
+    return getattr(value, key, default)
+
+
+def extract_web_sources(response: Any) -> list[dict[str, str]]:
+    sources: list[dict[str, str]] = []
+
+    for item in obj_get(response, "output", []) or []:
+        action = obj_get(item, "action")
+        for source in obj_get(action, "sources", []) or []:
+            url = obj_get(source, "url")
+            title = obj_get(source, "title", url)
+            if url:
+                sources.append({"title": title or url, "url": url})
+
+        for content in obj_get(item, "content", []) or []:
+            for annotation in obj_get(content, "annotations", []) or []:
+                if obj_get(annotation, "type") == "url_citation":
+                    url = obj_get(annotation, "url")
+                    title = obj_get(annotation, "title", url)
+                    if url:
+                        sources.append({"title": title or url, "url": url})
+
+    unique_sources: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for source in sources:
+        if source["url"] in seen_urls:
+            continue
+        seen_urls.add(source["url"])
+        unique_sources.append(source)
+    return unique_sources[:12]
+
+
+def fetch_web_context(settings: EngineSettings, query: str) -> dict[str, Any]:
+    if not settings.api_key:
+        raise ValueError("OpenAI API key belum tersedia. Isi key di sidebar untuk memakai pencarian internet.")
+
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("Install `openai` from requirements.txt to use web search.") from exc
+
+    client = OpenAI(api_key=settings.api_key)
+    prompt = f"""
+Anda membantu tim ERM Paragon membuat konteks risiko produk terkini.
+Gunakan pencarian web untuk menemukan konteks terbaru dan relevan.
+
+Fokus pencarian:
+{query}
+
+Output dalam Bahasa Indonesia:
+1. Ringkasan 5-8 poin konteks penting.
+2. Potensi dampak ke risiko produk Paragon.
+3. Sinyal yang perlu dipantau sebagai KRI.
+Cantumkan sitasi sumber web di dalam jawaban jika tersedia.
+"""
+
+    request = {
+        "model": settings.model,
+        "tools": [
+            {
+                "type": "web_search",
+                "user_location": {
+                    "type": "approximate",
+                    "country": "ID",
+                    "city": "Jakarta",
+                    "timezone": "Asia/Jakarta",
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "include": ["web_search_call.action.sources"],
+        "input": prompt,
+    }
+    if settings.reasoning_effort != "none":
+        request["reasoning"] = {"effort": settings.reasoning_effort}
+
+    try:
+        response = client.responses.create(**request)
+    except Exception:
+        request["tools"][0]["type"] = "web_search_preview"
+        response = client.responses.create(**request)
+
+    return {
+        "summary": clean_text(response.output_text),
+        "sources": extract_web_sources(response),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "query": query,
+    }
+
+
+def analyze_risks(
+    internal_sources: list[TextSource],
+    external_signals: list[dict[str, Any]],
+    min_relevance: int,
+) -> pd.DataFrame:
+    internal_text = "\n".join(source.text for source in internal_sources)
+    external_text = "\n".join(signal["signal"] for signal in external_signals)
+    rows: list[dict[str, Any]] = []
+
+    for risk_name, spec in RISK_LIBRARY.items():
+        keywords = spec["keywords"]
+        internal_hits = keyword_hits(internal_text, keywords)
+        external_hits = keyword_hits(external_text, keywords)
+        matched_signals = [
+            signal
+            for signal in external_signals
+            if keyword_hits(signal["signal"], keywords) > 0
+        ]
+        signal_severity = sum(signal.get("severity", 3) for signal in matched_signals)
+        max_signal_severity = max([signal.get("severity", 3) for signal in matched_signals] or [0])
+        evidence_count = internal_hits + external_hits + len(matched_signals)
+
+        relevance = clamp(1 + internal_hits * 0.45 + external_hits * 0.45 + signal_severity * 0.25, 1, 5)
+        if relevance < min_relevance and evidence_count == 0:
+            continue
+
+        likelihood_raw = (
+            1
+            + math.log1p(external_hits + len(matched_signals)) * 0.75
+            + math.log1p(internal_hits) * 0.45
+            + max_signal_severity * 0.2
+        )
+        impact_raw = spec["base_impact"] + max(0, max_signal_severity - 3) * 0.25
+        likelihood = clamp(likelihood_raw, 1, 5)
+        impact = clamp(impact_raw, 1, 5)
+        velocity = "Fast" if external_hits + signal_severity >= 5 else "Medium" if evidence_count else "Slow"
+        score = likelihood * impact
+        confidence = clamp(45 + evidence_count * 8 + min(signal_severity * 2, 20), 35, 95)
+
+        internal_evidence = extract_evidence(internal_text, keywords, limit=3)
+        external_evidence = extract_evidence(external_text, keywords, limit=3)
+
+        rows.append(
+            {
+                "Risk Theme": risk_name,
+                "Owner": spec["owner"],
+                "Risk Statement": spec["risk_statement"],
+                "Likelihood": likelihood,
+                "Impact": impact,
+                "Risk Score": score,
+                "Level": risk_level(score),
+                "Relevance": relevance,
+                "Velocity": velocity,
+                "Confidence": f"{confidence_label(confidence)} ({confidence}%)",
+                "Internal Evidence": " | ".join(internal_evidence) or "-",
+                "External Evidence": " | ".join(external_evidence) or "-",
+                "Recommended Controls": spec["controls"],
+                "KRI": spec["kri"],
+                "Response": spec["response"],
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(columns=result_columns())
+
+    df = pd.DataFrame(rows)
+    return df.sort_values(["Risk Score", "Relevance"], ascending=False).reset_index(drop=True)
+
+
+def truncate_text(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "\n[TRUNCATED FOR LLM CONTEXT]"
+
+
+def build_llm_context(
+    internal_sources: list[TextSource],
+    external_signals: list[dict[str, Any]],
+    baseline_df: pd.DataFrame,
+) -> str:
+    internal_blocks = []
+    for source in internal_sources:
+        internal_blocks.append(
+            f"### {source.name} ({source.source_type})\n{truncate_text(source.text, 5500)}"
+        )
+
+    external_blocks = []
+    for signal in external_signals:
+        external_blocks.append(
+            f"- source={signal['source']}; severity={signal.get('severity', 3)}; signal={signal['signal']}"
+        )
+
+    baseline_records = baseline_df[
+        [
+            "Risk Theme",
+            "Likelihood",
+            "Impact",
+            "Risk Score",
+            "Level",
+            "Internal Evidence",
+            "External Evidence",
+        ]
+    ].to_dict("records")
+
+    context = f"""
+Internal documents:
+{chr(10).join(internal_blocks) or "No internal documents provided."}
+
+External signals:
+{chr(10).join(external_blocks) or "No external signals provided."}
+
+Rules-based baseline:
+{json.dumps(baseline_records, ensure_ascii=False, indent=2)}
+"""
+    return truncate_text(context, MAX_PROMPT_CHARS)
+
+
+def llm_system_prompt() -> str:
+    return """
+Anda adalah analis enterprise risk management yang mendukung tata kelola risiko produk ParagonCorp.
+Gunakan logika COSO ERM 2017 Principle 10-11 dan ISO 31000 untuk risk identification/risk analysis.
+Fokus hanya pada risiko lini produk: regulasi/BPOM, halal, kualitas dan keamanan produk,
+rantai pasok, volatilitas biaya bahan baku, reputasi brand, serta sinyal eksternal pasar.
+
+Aturan:
+- Gunakan dokumen internal, sinyal eksternal, konteks internet, dan baseline yang diberikan sebagai evidence.
+- Jangan mengarang fakta di luar konteks yang tersedia.
+- Tulis seluruh output dalam Bahasa Indonesia yang ringkas dan mudah dipahami manajemen.
+- Setiap likelihood, impact, dan relevance memakai skala 1-5.
+- Risk Score adalah likelihood x impact.
+- Level mengikuti: 20-25 Extreme, 15-19 High, 8-14 Medium, 1-7 Low.
+- Sertakan evidence yang bisa direview manusia dan KRI yang praktis.
+- Output hanya structured data sesuai schema.
+"""
+
+
+def analyze_llm_risks(
+    internal_sources: list[TextSource],
+    external_signals: list[dict[str, Any]],
+    min_relevance: int,
+    settings: EngineSettings,
+) -> pd.DataFrame:
+    if not settings.api_key:
+        raise ValueError("OpenAI API key belum tersedia. Isi key di sidebar atau load dari encrypted storage.")
+
+    try:
+        from openai import OpenAI
+        from pydantic import BaseModel, Field
+    except ImportError as exc:
+        raise RuntimeError("Install `openai` and `pydantic` from requirements.txt to use LLM mode.") from exc
+
+    class LLMRiskItem(BaseModel):
+        risk_theme: str = Field(description="Tema risiko produk yang ringkas dalam Bahasa Indonesia.")
+        owner: str = Field(description="Fungsi pemilik risiko.")
+        risk_statement: str = Field(description="Pernyataan risiko sebab-peristiwa-dampak dalam Bahasa Indonesia.")
+        likelihood: int = Field(ge=1, le=5)
+        impact: int = Field(ge=1, le=5)
+        relevance: int = Field(ge=1, le=5)
+        velocity: str = Field(description="Lambat, Sedang, atau Cepat.")
+        confidence: str = Field(description="Rendah, Sedang, atau Tinggi dengan alasan singkat.")
+        internal_evidence: str = Field(description="Evidence internal, atau '-' jika tidak ada.")
+        external_evidence: str = Field(description="Evidence eksternal termasuk konteks internet, atau '-' jika tidak ada.")
+        recommended_controls: str = Field(description="Kontrol risiko atau perbaikan kontrol yang disarankan.")
+        kri: str = Field(description="Key risk indicators yang perlu dipantau.")
+        response: str = Field(description="Respons risiko: mitigasi, transfer, terima, hindari, atau monitor.")
+
+    class LLMRiskRegister(BaseModel):
+        executive_summary: str
+        risks: list[LLMRiskItem]
+
+    baseline_df = analyze_risks(internal_sources, external_signals, min_relevance)
+    context = build_llm_context(internal_sources, external_signals, baseline_df)
+    user_prompt = f"""
+Buat draft risk register AI-Augmented ERM untuk risiko produk Paragon.
+Kembalikan 4-8 risiko material. Prioritaskan risiko dengan evidence jelas dan relevance score >= {min_relevance}.
+
+Context:
+{context}
+"""
+
+    client = OpenAI(api_key=settings.api_key)
+    request: dict[str, Any] = {
+        "model": settings.model,
+        "input": [
+            {"role": "system", "content": llm_system_prompt()},
+            {"role": "user", "content": user_prompt},
+        ],
+        "text_format": LLMRiskRegister,
+    }
+    if settings.reasoning_effort != "none":
+        request["reasoning"] = {"effort": settings.reasoning_effort}
+
+    response = client.responses.parse(**request)
+    parsed = response.output_parsed
+    if not parsed or not parsed.risks:
+        return pd.DataFrame(columns=result_columns())
+
+    rows: list[dict[str, Any]] = []
+    for risk in parsed.risks:
+        likelihood = clamp(risk.likelihood, 1, 5)
+        impact = clamp(risk.impact, 1, 5)
+        relevance = clamp(risk.relevance, 1, 5)
+        score = likelihood * impact
+        if relevance < min_relevance:
+            continue
+        rows.append(
+            {
+                "Risk Theme": risk.risk_theme,
+                "Owner": risk.owner,
+                "Risk Statement": risk.risk_statement,
+                "Likelihood": likelihood,
+                "Impact": impact,
+                "Risk Score": score,
+                "Level": risk_level(score),
+                "Relevance": relevance,
+                "Velocity": risk.velocity,
+                "Confidence": risk.confidence,
+                "Internal Evidence": risk.internal_evidence or "-",
+                "External Evidence": risk.external_evidence or "-",
+                "Recommended Controls": risk.recommended_controls,
+                "KRI": risk.kri,
+                "Response": risk.response,
+                "Analysis Engine": "OpenAI LLM",
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return pd.DataFrame(columns=result_columns())
+    df = df.sort_values(["Risk Score", "Relevance"], ascending=False).reset_index(drop=True)
+    df.attrs["summary"] = parsed.executive_summary
+    return df
+
+
+def result_columns() -> list[str]:
+    return [
+        "Risk Theme",
+        "Owner",
+        "Risk Statement",
+        "Likelihood",
+        "Impact",
+        "Risk Score",
+        "Level",
+        "Relevance",
+        "Velocity",
+        "Confidence",
+        "Internal Evidence",
+        "External Evidence",
+        "Recommended Controls",
+        "KRI",
+        "Response",
+    ]
+
+
+def build_heatmap(df: pd.DataFrame) -> pd.DataFrame:
+    matrix = pd.DataFrame(0, index=[5, 4, 3, 2, 1], columns=[1, 2, 3, 4, 5])
+    if df.empty:
+        return matrix
+    for _, row in df.iterrows():
+        matrix.loc[int(row["Impact"]), int(row["Likelihood"])] += 1
+    matrix.index.name = "Impact"
+    matrix.columns.name = "Likelihood"
+    return matrix
+
+
+def style_level(value: str) -> str:
+    colors = {
+        "Extreme": "background-color: #7f1d1d; color: white",
+        "High": "background-color: #b45309; color: white",
+        "Medium": "background-color: #0f766e; color: white",
+        "Low": "background-color: #475569; color: white",
+    }
+    return colors.get(value, "")
+
+
+def dataframe_column_config(columns: list[str]) -> dict[str, Any]:
+    config: dict[str, Any] = {}
+    for column in columns:
+        label = COLUMN_LABELS.get(column, column)
+        if column == "Review Decision":
+            config[column] = st.column_config.SelectboxColumn(label, options=REVIEW_DECISIONS, required=True)
+        elif column in {"Likelihood", "Impact", "Relevance"}:
+            config[column] = st.column_config.NumberColumn(label, min_value=1, max_value=5, step=1)
+        elif column == "Risk Score":
+            config[column] = st.column_config.NumberColumn(label)
+        else:
+            config[column] = st.column_config.TextColumn(label)
+    return config
+
+
+def normalize_risk_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df.copy()
+
+    normalized = df.copy()
+    for column in result_columns():
+        if column not in normalized.columns:
+            normalized[column] = "-"
+    if "Review Decision" not in normalized.columns:
+        normalized["Review Decision"] = "Review Ulang"
+    if "Review Note" not in normalized.columns:
+        normalized["Review Note"] = ""
+
+    for column in ["Likelihood", "Impact", "Relevance"]:
+        normalized[column] = pd.to_numeric(normalized[column], errors="coerce").fillna(1)
+        normalized[column] = normalized[column].map(lambda value: clamp(value, 1, 5))
+
+    normalized["Risk Score"] = normalized["Likelihood"] * normalized["Impact"]
+    normalized["Level"] = normalized["Risk Score"].map(risk_level)
+    normalized["Review Decision"] = normalized["Review Decision"].where(
+        normalized["Review Decision"].isin(REVIEW_DECISIONS),
+        "Review Ulang",
+    )
+    return normalized
+
+
+def editable_columns(df: pd.DataFrame) -> list[str]:
+    columns = [
+        "Review Decision",
+        "Review Note",
+        "Risk Theme",
+        "Owner",
+        "Likelihood",
+        "Impact",
+        "Risk Score",
+        "Level",
+        "Relevance",
+        "Velocity",
+        "Confidence",
+        "Risk Statement",
+        "Internal Evidence",
+        "External Evidence",
+        "Recommended Controls",
+        "KRI",
+        "Response",
+    ]
+    if "Analysis Engine" in df.columns:
+        columns.insert(1, "Analysis Engine")
+    return [column for column in columns if column in df.columns]
+
+
+def render_header() -> None:
+    st.set_page_config(page_title=APP_TITLE, page_icon="ERM", layout="wide")
+    st.markdown(
+        """
+        <style>
+        :root {
+            --rsm-grey: #5E6061;
+            --rsm-green: #54B54B;
+            --rsm-blue: #3C9DCD;
+            --rsm-ink: #263238;
+            --rsm-line: #D8DEE4;
+            --rsm-soft: #F6F8FA;
+        }
+        .stApp {background: #F7F9FB;}
+        .block-container {padding-top: 1rem; padding-bottom: 2rem; max-width: 1480px;}
+        h1, h2, h3 {letter-spacing: 0 !important; color: var(--rsm-ink);}
+        h1 {font-size: 1.8rem !important;}
+        h2 {font-size: 1.2rem !important; margin-top: 1.2rem !important;}
+        h3 {font-size: 1rem !important; margin-top: .9rem !important;}
+        [data-testid="stSidebar"] {background: #FFFFFF; border-right: 1px solid var(--rsm-line);}
+        [data-testid="stSidebar"] h2 {color: var(--rsm-grey);}
+        div.stButton > button[kind="primary"] {
+            background: var(--rsm-blue);
+            border: 1px solid var(--rsm-blue);
+            color: white;
+            border-radius: 6px;
+            font-weight: 700;
+        }
+        div.stButton > button {
+            border-radius: 6px;
+            border: 1px solid var(--rsm-line);
+        }
+        [data-testid="stDataFrame"], [data-testid="stDataEditor"] {
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            overflow: hidden;
+            background: white;
+        }
+        [data-testid="stMetricValue"] {font-size: 1.45rem;}
+        [data-testid="stMetric"] {
+            background: white;
+            border: 1px solid var(--rsm-line);
+            border-radius: 6px;
+            padding: .8rem 1rem;
+        }
+        .rsm-hero {
+            background: #FFFFFF;
+            border: 1px solid var(--rsm-line);
+            border-top: 5px solid var(--rsm-blue);
+            border-radius: 6px;
+            padding: 1.1rem 1.2rem;
+            margin-bottom: 1.1rem;
+            display: flex;
+            justify-content: space-between;
+            gap: 1.2rem;
+            align-items: flex-start;
+        }
+        .rsm-eyebrow {
+            color: var(--rsm-grey);
+            font-size: .76rem;
+            font-weight: 800;
+            letter-spacing: .11rem;
+            text-transform: uppercase;
+            margin-bottom: .25rem;
+        }
+        .rsm-title {
+            color: var(--rsm-ink);
+            font-size: 1.7rem;
+            font-weight: 800;
+            line-height: 1.18;
+        }
+        .rsm-subtitle {
+            color: #52616B;
+            font-size: .95rem;
+            margin-top: .35rem;
+        }
+        .rsm-lockup {
+            min-width: 128px;
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: .55rem;
+        }
+        .rsm-bars {
+            width: 42px;
+            height: 28px;
+            display: grid;
+            grid-template-columns: 13px 13px 13px;
+            gap: 3px;
+            align-items: end;
+        }
+        .rsm-bars span {display: block; height: 10px;}
+        .rsm-bars span:nth-child(1) {background: var(--rsm-grey);}
+        .rsm-bars span:nth-child(2) {background: var(--rsm-green);}
+        .rsm-bars span:nth-child(3) {background: var(--rsm-blue);}
+        .rsm-wordmark {
+            color: var(--rsm-grey);
+            font-size: 2rem;
+            font-weight: 900;
+            letter-spacing: -.03rem;
+        }
+        .risk-note {
+            border-left: 4px solid var(--rsm-green);
+            padding: .75rem 1rem;
+            background: #FFFFFF;
+            border-top: 1px solid var(--rsm-line);
+            border-right: 1px solid var(--rsm-line);
+            border-bottom: 1px solid var(--rsm-line);
+            border-radius: 0 6px 6px 0;
+            color: #263238;
+            margin-bottom: .6rem;
+        }
+        .small-muted {color: #64748b; font-size: .9rem;}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        """
+        <div class="rsm-hero">
+            <div>
+                <div class="rsm-eyebrow">AI-Augmented ERM Prototype</div>
+                <div class="rsm-title">Paragon Product Risk Intelligence</div>
+                <div class="rsm-subtitle">Draft risiko produk berbasis dokumen internal, sinyal eksternal, konteks internet, dan validasi risk owner.</div>
+            </div>
+            <div class="rsm-lockup" aria-label="RSM brand lockup">
+                <div class="rsm-bars"><span></span><span></span><span></span></div>
+                <div class="rsm-wordmark">RSM</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_sidebar() -> tuple[int, bool, EngineSettings]:
+    with st.sidebar:
+        st.header("Pengaturan")
+        st.caption("Isi API key, pilih mode, lalu buat draft analisis.")
+
+        engine = st.radio(
+            "Mode analisis",
+            options=["OpenAI LLM", "Mesin aturan (offline)"],
+            help="OpenAI LLM untuk analisis berbasis AI. Mesin aturan berjalan offline sebagai fallback.",
+        )
+
+        env_api_key = os.getenv("OPENAI_API_KEY", "") or streamlit_secret("OPENAI_API_KEY")
+        session_api_key = st.session_state.get("openai_api_key", "")
+        api_key_input = st.text_input(
+            "OpenAI API key",
+            type="password",
+            placeholder="sk-...",
+            help="Disimpan di session lokal Streamlit. Tidak ditulis ke file kecuali Anda memilih simpan terenkripsi.",
+        )
+        if api_key_input:
+            st.session_state["openai_api_key"] = api_key_input.strip()
+            session_api_key = api_key_input.strip()
+
+        effective_api_key = session_api_key or env_api_key
+        source_label = "session/encrypted storage" if session_api_key else "environment/secrets" if env_api_key else "not set"
+        st.caption(f"API key: {mask_api_key(effective_api_key)} ({source_label})")
+
+        with st.expander("Simpan API key lokal (opsional)", expanded=False):
+            st.write("Key disimpan terenkripsi di `.erm_local/openai_api_key.enc.json` dan dibuka dengan passphrase lokal.")
+            passphrase = st.text_input("Encryption passphrase", type="password")
+            col_save, col_load, col_delete = st.columns(3)
+            if col_save.button("Save encrypted", width="stretch"):
+                try:
+                    save_api_key_encrypted(effective_api_key, passphrase)
+                    st.success("API key tersimpan terenkripsi secara lokal.")
+                except Exception as exc:
+                    st.error(str(exc))
+            if col_load.button("Load", width="stretch"):
+                try:
+                    st.session_state["openai_api_key"] = load_api_key_encrypted(passphrase)
+                    effective_api_key = st.session_state["openai_api_key"]
+                    st.success("API key berhasil dibuka ke session.")
+                except Exception as exc:
+                    st.error(str(exc))
+            if col_delete.button("Delete", width="stretch"):
+                delete_encrypted_api_key()
+                st.session_state.pop("openai_api_key", None)
+                effective_api_key = env_api_key
+                st.success("Encrypted API key lokal dihapus.")
+            st.caption("Status file: " + ("tersimpan" if encrypted_key_exists() else "belum ada"))
+
+        with st.expander("Advanced", expanded=False):
+            min_relevance = st.slider("Minimum relevance score", 1, 5, 2)
+            show_method = st.toggle("Tampilkan metode scoring", value=False)
+            model = st.text_input(
+                "OpenAI model",
+                value=st.session_state.get(
+                    "openai_model",
+                    os.getenv("OPENAI_MODEL", "") or streamlit_secret("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+                ),
+            )
+            st.session_state["openai_model"] = model.strip() or DEFAULT_OPENAI_MODEL
+            reasoning_effort = st.selectbox(
+                "Reasoning effort",
+                options=["none", "low", "medium", "high"],
+                index=1,
+            )
+            fallback_to_rules = st.checkbox("Fallback ke mesin aturan jika LLM error", value=True)
+
+        st.divider()
+        st.caption("Untuk demo lokal, API key hanya dipakai saat tombol analisis ditekan.")
+
+    settings = EngineSettings(
+        engine=engine,
+        api_key=effective_api_key,
+        model=st.session_state["openai_model"],
+        reasoning_effort=reasoning_effort,
+        fallback_to_rules=fallback_to_rules,
+    )
+    return min_relevance, show_method, settings
+
+
+def render_inputs() -> tuple[list[TextSource], list[dict[str, Any]]]:
+    left, right = st.columns([1.05, 0.95], gap="large")
+
+    with left:
+        st.subheader("1. Dokumen Internal")
+        uploaded_files = st.file_uploader(
+            "Upload dokumen internal",
+            type=["txt", "md", "csv", "pdf", "docx"],
+            accept_multiple_files=True,
+        )
+        use_sample_internal = st.checkbox("Gunakan contoh dokumen internal Paragon", value=True)
+        pasted_internal = st.text_area(
+            "Atau paste ringkasan dokumen",
+            height=170,
+            placeholder="Contoh: complaint report, QA deviation, supplier update, RCSA, audit finding, sales loss event...",
+        )
+
+    with right:
+        st.subheader("2. Sinyal Eksternal")
+        selected = st.multiselect(
+            "Pilih contoh sinyal",
+            options=[signal["signal"] for signal in SAMPLE_SIGNALS],
+            default=[signal["signal"] for signal in SAMPLE_SIGNALS],
+        )
+        manual_external = st.text_area(
+            "Tambahkan berita/regulasi",
+            height=205,
+            placeholder="Satu sinyal per baris. Tambahkan [1]-[5] untuk severity, misal: [5] BPOM merilis aturan baru klaim sunscreen...",
+        )
+
+    internal_sources: list[TextSource] = []
+    for uploaded_file in uploaded_files or []:
+        internal_sources.append(read_uploaded_file(uploaded_file))
+
+    if use_sample_internal:
+        internal_sources.append(
+            TextSource(
+                name="sample_internal_product_risk.txt",
+                text=clean_text(SAMPLE_INTERNAL_DOCUMENT),
+                source_type="Internal sample",
+            )
+        )
+
+    if clean_text(pasted_internal):
+        internal_sources.append(
+            TextSource(name="pasted_internal_context", text=clean_text(pasted_internal), source_type="Internal pasted")
+        )
+
+    external_signals = [signal for signal in SAMPLE_SIGNALS if signal["signal"] in selected]
+    external_signals.extend(parse_external_text(manual_external))
+    return internal_sources, external_signals
+
+
+def render_web_context(settings: EngineSettings) -> list[dict[str, Any]]:
+    st.subheader("3. Konteks Internet")
+    st.caption("Opsional. Gunakan untuk memperbarui konteks eksternal sebelum membuat draft analisis.")
+    updated_this_run = False
+
+    col_left, col_right = st.columns([0.8, 0.2])
+    with col_left:
+        web_query = st.text_area(
+            "Fokus pencarian",
+            value=st.session_state.get("web_query", DEFAULT_WEB_QUERY),
+            height=140,
+        )
+        st.session_state["web_query"] = web_query
+    with col_right:
+        web_severity = st.slider("Severity konteks", 1, 5, 4)
+        include_web_context = st.checkbox(
+            "Masukkan ke analisis",
+            value=bool(st.session_state.get("web_context")),
+            help="Jika aktif, ringkasan internet akan diperlakukan sebagai evidence eksternal.",
+        )
+
+    if st.button("Update Konteks Internet", width="stretch"):
+        try:
+            with st.spinner("Mencari dan merangkum konteks internet..."):
+                st.session_state["web_context"] = fetch_web_context(settings, web_query)
+            updated_this_run = True
+            st.success("Konteks internet berhasil diperbarui.")
+        except Exception as exc:
+            st.error(str(exc))
+
+    web_context = st.session_state.get("web_context")
+    if web_context:
+        with st.expander(f"Konteks internet terakhir ({web_context['updated_at']})", expanded=True):
+            st.markdown(web_context["summary"])
+            sources = web_context.get("sources", [])
+            if sources:
+                st.markdown("**Sumber**")
+                for source in sources:
+                    st.markdown(f"- [{source['title']}]({source['url']})")
+            else:
+                st.caption("Sumber eksplisit tidak tersedia dari respons API.")
+
+    if (include_web_context or updated_this_run) and web_context:
+        return [
+            {
+                "source": "Konteks internet terkini",
+                "signal": web_context["summary"],
+                "severity": web_severity,
+            }
+        ]
+    return []
+
+
+def render_methodology() -> None:
+    with st.expander("Metode scoring prototype", expanded=False):
+        st.markdown(
+            """
+            Prototype ini memiliki dua engine: mesin aturan offline dan mode OpenAI LLM.
+            Mesin aturan memakai NLP sederhana dan taksonomi risiko awal. Mode LLM memakai structured output
+            agar hasil model langsung masuk ke risk register yang reviewable.
+
+            - **Relevance**: kecocokan kata kunci dan sinyal dengan risk taxonomy produk.
+            - **Likelihood**: frekuensi evidence internal ditambah kekuatan sinyal eksternal.
+            - **Impact**: baseline impact per risk theme, dinaikkan oleh severity sinyal.
+            - **Confidence**: jumlah evidence dan kualitas sinyal yang ditemukan.
+            - **Encrypted key storage**: API key dapat disimpan lokal dalam file terenkripsi dengan passphrase.
+            - **Human review**: seluruh output tetap perlu divalidasi owner risiko sebelum masuk risk register formal.
+            """
+        )
+
+
+def render_results(df: pd.DataFrame, internal_sources: list[TextSource], external_signals: list[dict[str, Any]]) -> None:
+    st.divider()
+    st.subheader("4. Draft Analisis Risiko")
+
+    if df.empty:
+        st.info("Klik tombol analisis untuk membuat draft. Draft bisa diedit sebelum disimpan ke risk register.")
+        render_saved_register()
+        return
+
+    df = normalize_risk_dataframe(df)
+    extreme_high = int(df["Level"].isin(["Extreme", "High"]).sum())
+    top_score = int(df["Risk Score"].max())
+    source_count = len(internal_sources) + len(external_signals)
+
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Draft risiko", len(df))
+    metric_cols[1].metric("Extreme/High", extreme_high)
+    metric_cols[2].metric("Top score", f"{top_score}/25")
+    metric_cols[3].metric("Sumber evidence", source_count)
+
+    top = df.iloc[0]
+    if df.attrs.get("summary"):
+        st.info(df.attrs["summary"])
+
+    st.markdown(
+        f"""
+        <div class="risk-note">
+        <strong>Prioritas utama:</strong> {top["Risk Theme"]}.
+        Score {top["Risk Score"]}/25, level {top["Level"]}, owner {top["Owner"]}.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.caption("Pilih keputusan review untuk setiap risiko, lalu simpan. Hanya risiko `Setuju` yang masuk daftar Risk Register.")
+    edited_df = st.data_editor(
+        df[editable_columns(df)],
+        key="draft_editor",
+        width="stretch",
+        hide_index=True,
+        num_rows="dynamic",
+        disabled=["Risk Score", "Level"],
+        column_config=dataframe_column_config(editable_columns(df)),
+    )
+    edited_df = normalize_risk_dataframe(edited_df)
+    st.session_state["edited_draft_df"] = edited_df
+
+    action_cols = st.columns([1, 1, 1])
+    if action_cols[0].button("Simpan Keputusan Review", type="primary", width="stretch"):
+        batch_id, counts = save_review_decisions(edited_df)
+        st.success(
+            "Keputusan tersimpan ke database lokal "
+            f"(`{LOCAL_DB_FILE.name}`), batch {batch_id}. "
+            f"Setuju: {counts['Setuju']}, Review ulang: {counts['Review Ulang']}, Tolak: {counts['Tolak']}."
+        )
+    if action_cols[1].button("Kosongkan Draft", width="stretch"):
+        st.session_state.pop("risk_df", None)
+        st.session_state.pop("edited_draft_df", None)
+        st.rerun()
+
+    csv = edited_df.to_csv(index=False).encode("utf-8")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    action_cols[2].download_button(
+        "Download Draft CSV",
+        data=csv,
+        file_name=f"paragon_product_risk_draft_{timestamp}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+
+    tab1, tab2, tab3 = st.tabs(["Evidence", "Risk Matrix", "Action Plan"])
+    with tab1:
+        for _, row in edited_df.iterrows():
+            with st.expander(f"{row['Risk Theme']} - {row['Level']}"):
+                st.write(row["Risk Statement"])
+                st.markdown("**Internal evidence**")
+                st.write(row["Internal Evidence"])
+                st.markdown("**External evidence**")
+                st.write(row["External Evidence"])
+
+    with tab2:
+        matrix = build_heatmap(edited_df)
+        st.dataframe(matrix, width="stretch")
+        st.caption("Angka di cell menunjukkan jumlah risk themes pada kombinasi likelihood-impact.")
+
+    with tab3:
+        response_cols = ["Risk Theme", "Owner", "Recommended Controls", "KRI", "Response"]
+        st.dataframe(
+            edited_df[response_cols],
+            width="stretch",
+            hide_index=True,
+            column_config=dataframe_column_config(response_cols),
+        )
+
+    render_saved_register()
+
+
+def render_saved_register() -> None:
+    database_df = load_review_database()
+    st.divider()
+    st.subheader("5. Risk Register")
+    if database_df.empty:
+        st.caption("Belum ada risiko yang disimpan. Review draft dulu, lalu klik Simpan Keputusan Review.")
+        return
+
+    approved_df = database_df[database_df["Review Decision"] == "Setuju"].copy()
+    review_df = database_df[database_df["Review Decision"] == "Review Ulang"].copy()
+    rejected_df = database_df[database_df["Review Decision"] == "Tolak"].copy()
+
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Masuk register", len(approved_df))
+    metric_cols[1].metric("Review ulang", len(review_df))
+    metric_cols[2].metric("Ditolak", len(rejected_df))
+    metric_cols[3].metric("DB lokal", LOCAL_DB_FILE.name)
+
+    if approved_df.empty:
+        st.caption("Belum ada risiko dengan keputusan Setuju.")
+    else:
+        register_df = normalize_risk_dataframe(approved_df)
+        st.dataframe(
+            register_df,
+            width="stretch",
+            hide_index=True,
+            column_config=dataframe_column_config(register_df.columns.tolist()),
+        )
+
+    with st.expander("Riwayat review dan keputusan", expanded=False):
+        st.dataframe(
+            database_df,
+            width="stretch",
+            hide_index=True,
+            column_config=dataframe_column_config(database_df.columns.tolist()),
+        )
+
+    action_cols = st.columns([1, 1])
+    csv = database_df.to_csv(index=False).encode("utf-8")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    action_cols[0].download_button(
+        "Download Database Review CSV",
+        data=csv,
+        file_name=f"paragon_product_risk_review_database_{timestamp}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    if action_cols[1].button("Hapus Database Lokal", width="stretch"):
+        clear_review_database()
+        st.success("Database review lokal sudah dikosongkan.")
+        st.rerun()
+
+    approved_csv = approved_df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "Download Risk Register CSV",
+        data=approved_csv,
+        file_name=f"paragon_product_risk_register_{timestamp}.csv",
+        mime="text/csv",
+    )
+
+
+def render_source_preview(internal_sources: list[TextSource], external_signals: list[dict[str, Any]]) -> None:
+    with st.expander("Preview sumber evidence", expanded=False):
+        st.markdown("**Dokumen internal**")
+        if not internal_sources:
+            st.write("Belum ada dokumen internal.")
+        for source in internal_sources:
+            st.markdown(f"- `{source.name}` ({source.source_type}), {len(source.text):,} karakter")
+
+        st.markdown("**Sinyal eksternal**")
+        if not external_signals:
+            st.write("Belum ada sinyal eksternal.")
+        for signal in external_signals:
+            st.markdown(f"- [{signal.get('severity', 3)}] {signal['source']}: {signal['signal']}")
+
+
+def main() -> None:
+    render_header()
+    min_relevance, show_method, settings = render_sidebar()
+    internal_sources, external_signals = render_inputs()
+    web_signals = render_web_context(settings)
+    combined_external_signals = external_signals + web_signals
+
+    render_source_preview(internal_sources, combined_external_signals)
+    if show_method:
+        render_methodology()
+
+    button_label = "Buat Draft Analisis Risiko"
+    if st.button(button_label, type="primary", width="stretch"):
+        try:
+            with st.spinner("Menyusun draft analisis risiko..."):
+                if settings.engine == "OpenAI LLM":
+                    st.session_state["risk_df"] = analyze_llm_risks(
+                        internal_sources,
+                        combined_external_signals,
+                        min_relevance,
+                        settings,
+                    )
+                else:
+                    st.session_state["risk_df"] = analyze_risks(internal_sources, combined_external_signals, min_relevance)
+                    st.session_state["risk_df"].attrs["summary"] = "Mesin aturan offline digunakan untuk draft awal."
+        except Exception as exc:
+            if settings.fallback_to_rules:
+                st.warning(f"Mode LLM gagal: {exc}. Menggunakan mesin aturan offline sebagai fallback.")
+                st.session_state["risk_df"] = analyze_risks(internal_sources, combined_external_signals, min_relevance)
+                st.session_state["risk_df"].attrs["summary"] = "Fallback mesin aturan offline digunakan karena mode LLM gagal."
+            else:
+                st.error(str(exc))
+                return
+        st.session_state["sources"] = internal_sources
+        st.session_state["signals"] = combined_external_signals
+
+    render_results(
+        st.session_state.get("risk_df", pd.DataFrame(columns=result_columns())),
+        st.session_state.get("sources", internal_sources),
+        st.session_state.get("signals", combined_external_signals),
+    )
+
+
+if __name__ == "__main__":
+    main()
