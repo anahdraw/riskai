@@ -42,6 +42,9 @@ COLUMN_LABELS = {
     "Recommended Controls": "Kontrol yang Disarankan",
     "KRI": "KRI",
     "Response": "Respons Risiko",
+    "Opportunity": "Peluang Strategis",
+    "Opportunity Action": "Aksi Menangkap Peluang",
+    "Opportunity Trigger": "Sinyal Timing Peluang",
     "Register Status": "Status Register",
     "Registered At": "Waktu Masuk Register",
     "Review Decision": "Keputusan Review",
@@ -132,6 +135,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Regulatory watchlist, legal review klaim, gap assessment formula-label, dan approval gate sebelum launch atau relaunch.",
         "kri": "Jumlah perubahan regulasi relevan, SLA approval BPOM, temuan label/claim review, SKU dengan dokumen izin edar mendekati expiry.",
         "response": "Mitigate: lakukan impact assessment per SKU dan prioritaskan produk dengan penjualan tinggi atau klaim sensitif.",
+        "opportunity": "Menjadi brand yang paling cepat menyesuaikan klaim, label, dan formula sehingga trust konsumen dan retailer naik.",
+        "opportunity_action": "Siapkan regulatory fast-track squad untuk SKU prioritas dan buat claim library yang siap dipakai tim brand saat aturan berubah.",
+        "opportunity_trigger": "Draft/peraturan BPOM baru, lonjakan diskusi klaim produk, atau banyak kompetitor yang belum siap compliance.",
     },
     "Volatilitas Harga Bahan Baku": {
         "owner": "Procurement dan Finance",
@@ -154,6 +160,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Supplier hedging, dual sourcing, formula cost review, should-cost model, dan approval deviasi margin.",
         "kri": "Harga minyak, indeks resin plastik, purchase price variance, margin per SKU, coverage kontrak bahan strategis.",
         "response": "Mitigate/transfer: aktifkan alternatif supplier, renegosiasi kontrak, dan simulasi pricing atau pack-size.",
+        "opportunity": "Mendorong inovasi formula, kemasan, dan pack-size yang lebih efisien sebelum kompetitor menaikkan harga.",
+        "opportunity_action": "Jalankan value engineering sprint untuk SKU high-volume dan siapkan opsi bundling atau ukuran ekonomis dengan margin terjaga.",
+        "opportunity_trigger": "Harga bahan naik melewati threshold, supplier memberi sinyal kenaikan kontrak, atau margin SKU prioritas turun.",
     },
     "Gangguan Rantai Pasok": {
         "owner": "Supply Chain",
@@ -176,6 +185,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Safety stock untuk material kritikal, supplier risk rating, alternate lane, dan weekly exception meeting.",
         "kri": "Supplier OTIF, lead time variance, inventory days of cover, freight cost index, material shortage incidents.",
         "response": "Mitigate: tetapkan buffer material kritikal dan scenario plan untuk SKU prioritas.",
+        "opportunity": "Mengamankan availability produk saat pasar terganggu dan merebut share dari kompetitor yang mengalami stockout.",
+        "opportunity_action": "Prioritaskan produksi SKU hero, buka alternate lane/supplier lokal, dan sinkronkan kampanye dengan stok yang paling aman.",
+        "opportunity_trigger": "Lead time impor melebar, freight naik, kompetitor stockout, atau distributor meminta alokasi ekstra.",
     },
     "Kualitas dan Keamanan Produk": {
         "owner": "Quality Assurance",
@@ -201,6 +213,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Trend complaint, CAPA, release gate berbasis risiko, stability monitoring, dan QA escalation untuk batch prioritas.",
         "kri": "Complaint rate per million units, batch rejection, deviation aging, CAPA overdue, hasil stability test kritikal.",
         "response": "Mitigate: buka investigasi QA untuk sinyal high severity dan lakukan containment pada SKU terdampak.",
+        "opportunity": "Mengubah insight complaint menjadi perbaikan produk dan klaim kualitas yang lebih kuat di mata konsumen.",
+        "opportunity_action": "Bangun complaint-to-innovation loop untuk SKU prioritas dan uji quick reformulation atau packaging improvement.",
+        "opportunity_trigger": "Pola complaint berulang, hasil stability menunjukkan area perbaikan, atau review konsumen menyebut kebutuhan baru.",
     },
     "Kepatuhan Halal dan Etika": {
         "owner": "Halal Assurance dan Regulatory",
@@ -219,6 +234,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Halal document tracker, supplier onboarding checklist, traceability review, dan early renewal reminder.",
         "kri": "Material tanpa dokumen halal valid, renewal overdue, lead time approval halal, supplier document completeness.",
         "response": "Mitigate: freeze material berisiko tinggi sampai dokumen lengkap atau gunakan alternatif material tersertifikasi.",
+        "opportunity": "Memperkuat positioning halal assurance sebagai pembeda brand lokal dan mempercepat ekspansi channel yang sensitif halal.",
+        "opportunity_action": "Buat halal-ready supplier pool dan materi komunikasi traceability untuk brand yang relevan.",
+        "opportunity_trigger": "Aturan halal baru, demand retailer/channel halal meningkat, atau kompetitor mengalami isu dokumen halal.",
     },
     "Reputasi Brand dan Kepercayaan Pasar": {
         "owner": "Brand, Corporate Communication, dan CX",
@@ -240,6 +258,9 @@ RISK_LIBRARY: dict[str, dict[str, Any]] = {
         "controls": "Social listening, claim substantiation pack, response playbook, dan eskalasi cepat ke QA-Regulatory.",
         "kri": "Negative sentiment ratio, volume complaint per brand, top issue velocity, response time, share of negative mentions.",
         "response": "Mitigate: siapkan holding statement berbasis fakta dan sinkronkan investigasi QA dengan komunikasi brand.",
+        "opportunity": "Menangkap perubahan kebutuhan konsumen lebih cepat dan membangun narasi brand yang responsif serta berbasis evidence.",
+        "opportunity_action": "Ubah top consumer pain point menjadi content, edukasi produk, atau backlog inovasi bersama Brand, CX, dan R&D.",
+        "opportunity_trigger": "Topik sosial naik cepat, sentiment kompetitor melemah, atau konsumen meminta benefit/format produk baru.",
     },
 }
 
@@ -422,6 +443,9 @@ def init_local_db() -> None:
                 recommended_controls TEXT,
                 kri TEXT,
                 response TEXT,
+                opportunity TEXT,
+                opportunity_action TEXT,
+                opportunity_trigger TEXT,
                 analysis_engine TEXT,
                 duplicate_status TEXT,
                 similar_risk TEXT,
@@ -443,6 +467,9 @@ def init_local_db() -> None:
             "similar_risk": "ALTER TABLE risk_reviews ADD COLUMN similar_risk TEXT",
             "duplicate_score": "ALTER TABLE risk_reviews ADD COLUMN duplicate_score INTEGER",
             "appetite_status": "ALTER TABLE risk_reviews ADD COLUMN appetite_status TEXT",
+            "opportunity": "ALTER TABLE risk_reviews ADD COLUMN opportunity TEXT",
+            "opportunity_action": "ALTER TABLE risk_reviews ADD COLUMN opportunity_action TEXT",
+            "opportunity_trigger": "ALTER TABLE risk_reviews ADD COLUMN opportunity_trigger TEXT",
         }
         for column, statement in migrations.items():
             if column not in existing_columns:
@@ -485,10 +512,11 @@ def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
                 INSERT INTO risk_reviews (
                     batch_id, risk_theme, owner, risk_statement, likelihood, impact,
                     risk_score, level, relevance, velocity, confidence, internal_evidence,
-                    external_evidence, recommended_controls, kri, response, analysis_engine,
+                    external_evidence, recommended_controls, kri, response,
+                    opportunity, opportunity_action, opportunity_trigger, analysis_engine,
                     duplicate_status, similar_risk, duplicate_score, appetite_status,
                     review_decision, review_note, register_status, registered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -507,6 +535,9 @@ def save_review_decisions(df: pd.DataFrame) -> tuple[str, dict[str, int]]:
                     row.get("Recommended Controls", ""),
                     row.get("KRI", ""),
                     row.get("Response", ""),
+                    row.get("Opportunity", ""),
+                    row.get("Opportunity Action", ""),
+                    row.get("Opportunity Trigger", ""),
                     row.get("Analysis Engine", ""),
                     row.get("Duplicate Status", "Unik"),
                     row.get("Similar Risk", "-"),
@@ -544,6 +575,9 @@ def load_review_database() -> pd.DataFrame:
                 recommended_controls AS "Recommended Controls",
                 kri AS "KRI",
                 response AS "Response",
+                COALESCE(opportunity, '') AS "Opportunity",
+                COALESCE(opportunity_action, '') AS "Opportunity Action",
+                COALESCE(opportunity_trigger, '') AS "Opportunity Trigger",
                 analysis_engine AS "Analysis Engine",
                 COALESCE(duplicate_status, 'Unik') AS "Duplicate Status",
                 COALESCE(similar_risk, '-') AS "Similar Risk",
@@ -773,6 +807,9 @@ def analyze_risks(
                 "Recommended Controls": spec["controls"],
                 "KRI": spec["kri"],
                 "Response": spec["response"],
+                "Opportunity": spec["opportunity"],
+                "Opportunity Action": spec["opportunity_action"],
+                "Opportunity Trigger": spec["opportunity_trigger"],
             }
         )
 
@@ -815,6 +852,8 @@ def build_llm_context(
             "Impact",
             "Risk Score",
             "Level",
+            "Opportunity",
+            "Opportunity Trigger",
             "Internal Evidence",
             "External Evidence",
         ]
@@ -848,6 +887,8 @@ Aturan:
 - Risk Score adalah likelihood x impact.
 - Level mengikuti: 20-25 Extreme, 15-19 High, 8-14 Medium, 1-7 Low.
 - Sertakan evidence yang bisa direview manusia dan KRI yang praktis.
+- Untuk setiap risiko, sertakan opportunity yang bisa dimanfaatkan Paragon, aksi menangkap peluang,
+  dan sinyal timing agar perusahaan tidak terlambat bergerak.
 - Output hanya structured data sesuai schema.
 """
 
@@ -881,6 +922,9 @@ def analyze_llm_risks(
         recommended_controls: str = Field(description="Kontrol risiko atau perbaikan kontrol yang disarankan.")
         kri: str = Field(description="Key risk indicators yang perlu dipantau.")
         response: str = Field(description="Respons risiko: mitigasi, transfer, terima, hindari, atau monitor.")
+        opportunity: str = Field(description="Peluang strategis yang bisa didapat Paragon dari sinyal risiko ini.")
+        opportunity_action: str = Field(description="Aksi konkret untuk menangkap peluang sebelum kompetitor bergerak.")
+        opportunity_trigger: str = Field(description="Sinyal/timing yang menunjukkan peluang perlu segera dieksekusi.")
 
     class LLMRiskRegister(BaseModel):
         executive_summary: str
@@ -892,6 +936,7 @@ def analyze_llm_risks(
 Buat draft risk register AI-Augmented ERM untuk risiko produk Paragon.
 Kembalikan maksimal {settings.draft_risk_count} risiko material. Prioritaskan risiko dengan evidence jelas dan relevance score >= {min_relevance}.
 Hindari risiko yang terlalu mirip satu sama lain; gabungkan risiko yang punya sebab, event, dampak, dan owner yang sama.
+Untuk setiap risiko, jelaskan juga opportunity yang bisa ditangkap Paragon, aksi awal yang praktis, dan trigger kapan opportunity itu harus dikejar.
 
 Context:
 {context}
@@ -939,6 +984,9 @@ Context:
                 "Recommended Controls": risk.recommended_controls,
                 "KRI": risk.kri,
                 "Response": risk.response,
+                "Opportunity": risk.opportunity,
+                "Opportunity Action": risk.opportunity_action,
+                "Opportunity Trigger": risk.opportunity_trigger,
                 "Analysis Engine": "OpenAI LLM",
             }
         )
@@ -968,6 +1016,9 @@ def result_columns() -> list[str]:
         "Recommended Controls",
         "KRI",
         "Response",
+        "Opportunity",
+        "Opportunity Action",
+        "Opportunity Trigger",
     ]
 
 
@@ -1165,6 +1216,9 @@ def editable_columns(df: pd.DataFrame) -> list[str]:
         "Velocity",
         "Confidence",
         "Risk Statement",
+        "Opportunity",
+        "Opportunity Action",
+        "Opportunity Trigger",
         "Internal Evidence",
         "External Evidence",
         "Recommended Controls",
@@ -1988,6 +2042,8 @@ def render_methodology() -> None:
             - **Likelihood**: frekuensi evidence internal ditambah kekuatan sinyal eksternal.
             - **Impact**: baseline impact per risk theme, dinaikkan oleh severity sinyal.
             - **Confidence**: jumlah evidence dan kualitas sinyal yang ditemukan.
+            - **Opportunity**: upside yang bisa ditangkap jika Paragon bergerak lebih cepat dari kompetitor.
+            - **Opportunity trigger**: sinyal timing yang memicu aksi, misalnya regulasi baru, stockout kompetitor, kenaikan demand, atau perubahan sentiment.
             - **Encrypted key storage**: API key dapat disimpan lokal dalam file terenkripsi dengan passphrase.
             - **Human review**: seluruh output tetap perlu divalidasi owner risiko sebelum masuk risk register formal.
             """
@@ -2028,6 +2084,7 @@ def render_results(
         <div class="risk-note">
         <strong>Prioritas utama:</strong> {top["Risk Theme"]}.
         Score {top["Risk Score"]}/25, level {top["Level"]}, owner {top["Owner"]}.
+        <br><strong>Peluang:</strong> {top["Opportunity"]}
         </div>
         """,
         unsafe_allow_html=True,
@@ -2074,7 +2131,7 @@ def render_results(
         width="stretch",
     )
 
-    tab1, tab2, tab3 = st.tabs(["Evidence", "Risk Matrix", "Action Plan"])
+    tab1, tab2, tab3, tab4 = st.tabs(["Evidence", "Risk Matrix", "Opportunity", "Action Plan"])
     with tab1:
         for _, row in edited_df.iterrows():
             with st.expander(f"{row['Risk Theme']} - {row['Level']}"):
@@ -2083,12 +2140,32 @@ def render_results(
                 st.write(row["Internal Evidence"])
                 st.markdown("**External evidence**")
                 st.write(row["External Evidence"])
+                st.markdown("**Opportunity**")
+                st.write(row["Opportunity"])
+                st.markdown("**Opportunity trigger**")
+                st.write(row["Opportunity Trigger"])
 
     with tab2:
         render_risk_matrix(edited_df, risk_appetite)
 
     with tab3:
-        response_cols = ["Risk Theme", "Owner", "Recommended Controls", "KRI", "Response"]
+        opportunity_cols = ["Risk Theme", "Owner", "Opportunity", "Opportunity Action", "Opportunity Trigger"]
+        st.dataframe(
+            edited_df[opportunity_cols],
+            width="stretch",
+            hide_index=True,
+            column_config=dataframe_column_config(opportunity_cols),
+        )
+
+    with tab4:
+        response_cols = [
+            "Risk Theme",
+            "Owner",
+            "Recommended Controls",
+            "KRI",
+            "Response",
+            "Opportunity Action",
+        ]
         st.dataframe(
             edited_df[response_cols],
             width="stretch",
